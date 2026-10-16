@@ -2,19 +2,23 @@
 those starts against the current best policy.
 
 Four robots play in every environment: robots 0 and 1 are the red team,
-2 and 3 the blue team.  Environments come in two kinds of slot, fixed for
-the whole run:
+2 and 3 the blue team.  Environments come in three kinds of slot, fixed
+for the whole run, in this order:
 
-- self-play slots (the first ``num_envs - num_versus_best_envs``): the
-  learning policy plays all four robots.  Every episode is a ``selfplay``
-  episode drawn from the current ADR ranges, with one team, chosen at
-  random, as the attacking team the ranges describe.
-- versus-best slots (the last ``num_versus_best_envs``): the learning
+- self-play slots (the first ``num_envs - num_versus_best_envs -
+  num_lag_envs``): the learning policy plays all four robots.  Every
+  episode is a ``selfplay`` episode drawn from the current ADR ranges, with
+  one team, chosen at random, as the attacking team the ranges describe.
+- versus-best slots (the next ``num_versus_best_envs``): the learning
   policy plays red and the current best policy (``league.BestPolicyGate``)
   plays blue.  Each episode is either a ``probe`` (red attacks, one knob
   pinned at one edge of its range, success = red scores) or a ``match`` (a
   symmetric random start, scored win/draw/loss).  Matches decide when the
   learner replaces the best policy; probes move the ADR ranges.
+- lag slots (the last ``num_lag_envs``): the learning policy plays red and
+  its own snapshot from a fixed number of iterations earlier plays blue,
+  always from a symmetric match start (``lag`` episodes): whether the
+  learner beats its past self is the measure of progress.
 
 The knobs are the five knobs of the single-robot ADR (``adr.PARAMETERS``,
 same limits, start values and steps), which place the ball and one lead
@@ -49,8 +53,10 @@ Every start carries tags that come back in the finished-episode records:
 ``kind``, ``advantaged_team`` (the attacking team: 0 red, 1 blue, -1 none),
 ``probe_knob`` and ``probe_edge`` (-1 if not a probe), ``knob_values`` (the
 lead attacker's five single-robot values and the other robots' nearest
-distance to the ball; NaN for match starts) and ``opponent_generation``
-(which best policy blue played; results from an older one are ignored).
+distance to the ball; NaN for match starts) and ``opponent`` (which blue
+policy the episode started against: the best policy's generation in
+versus-best slots, the snapshot's iteration in lag slots; results against
+an earlier opponent are ignored).
 """
 
 from __future__ import annotations
@@ -63,8 +69,8 @@ import torch
 
 from .adr import LOWER, PARAMETERS as SINGLE_ROBOT_PARAMETERS, UPPER, ADRParameter, reset_geometry
 
-KINDS = ("selfplay", "probe", "match")
-SELFPLAY, PROBE, MATCH = range(len(KINDS))
+KINDS = ("selfplay", "probe", "match", "lag")
+SELFPLAY, PROBE, MATCH, LAG = range(len(KINDS))
 RED, BLUE = 0, 1
 NUM_ROBOTS = 4
 # Team of each robot slot.
@@ -209,28 +215,33 @@ class TeamADR:
         *,
         num_envs: int,
         num_versus_best_envs: int,
+        num_lag_envs: int = 0,
         probe_share: float = 0.5,
         buffer_size: int = 64,
         low_threshold: float = 0.2,
         high_threshold: float = 0.4,
         seed: int = 0,
     ) -> None:
-        if not 0 <= num_versus_best_envs <= num_envs:
-            raise ValueError("num_versus_best_envs must be within [0, num_envs]")
+        if min(num_versus_best_envs, num_lag_envs) < 0 or num_versus_best_envs + num_lag_envs > num_envs:
+            raise ValueError("versus-best and lag slots must fit in num_envs")
         if not 0.0 <= probe_share <= 1.0:
             raise ValueError("probe_share must be in [0, 1]")
         if not 0.0 <= low_threshold < high_threshold <= 1.0:
             raise ValueError("need 0 <= low_threshold < high_threshold <= 1")
         if buffer_size < 1:
             raise ValueError("buffer_size must be positive")
-        self.first_versus_best_env = num_envs - num_versus_best_envs
+        self.first_versus_best_env = num_envs - num_versus_best_envs - num_lag_envs
+        self.first_lag_env = num_envs - num_lag_envs
         self.probe_share = float(probe_share)
         self.buffer_size = int(buffer_size)
         self.low_threshold = float(low_threshold)
         self.high_threshold = float(high_threshold)
         self.generator = torch.Generator().manual_seed(int(seed))
-        # Which best policy versus-best episodes started against.
+        # Which best policy versus-best episodes start against, and the
+        # iteration of the snapshot lag episodes start against (both set by
+        # the trainer).
         self.opponent_generation = 0
+        self.lag_opponent = 0
         self._ranges = torch.tensor([[p.start, p.start] for p in PARAMETERS], dtype=torch.float64)
         shape = (len(PARAMETERS), 2)
         self._buffer_count = torch.zeros(shape, dtype=torch.long)
@@ -260,11 +271,16 @@ class TeamADR:
         ids = env_ids.detach().cpu().long()
         count = int(ids.numel())
         generator = self.generator
-        versus_best = ids >= self.first_versus_best_env
+        lag = ids >= self.first_lag_env
+        versus_best = (ids >= self.first_versus_best_env) & ~lag
         kind = torch.full((count,), SELFPLAY, dtype=torch.long)
         probe_draw = torch.rand(count, generator=generator, dtype=torch.float64) < self.probe_share
         kind[versus_best] = MATCH
         kind[versus_best & probe_draw] = PROBE
+        kind[lag] = LAG
+        opponent = torch.full((count,), -1, dtype=torch.long)
+        opponent[versus_best] = self.opponent_generation
+        opponent[lag] = self.lag_opponent
         advantaged = torch.randint(0, 2, (count,), generator=generator)
         advantaged[kind == PROBE] = RED
         lead = 2 * advantaged + torch.randint(0, 2, (count,), generator=generator)
@@ -287,7 +303,8 @@ class TeamADR:
             drawn[:, :OTHERS], draw_low[:, OTHERS], draw_high[:, OTHERS], lead.repeat_interleave(copies), generator
         )
         fits = fits.view(count, copies)
-        legal = fits.any(dim=1) | (kind == MATCH)
+        symmetric_kind = (kind == MATCH) | (kind == LAG)
+        legal = fits.any(dim=1) | symmetric_kind
         chosen = torch.arange(count) * copies + fits.to(torch.uint8).argmax(dim=1)
         values, robot, yaw, ball, red_side = drawn[chosen], robot[chosen], yaw[chosen], ball[chosen], red_side[chosen]
         stuck_probe = ~legal & (kind == PROBE)
@@ -298,8 +315,8 @@ class TeamADR:
         others[torch.arange(count), lead] = False
         to_ball = torch.linalg.vector_norm(robot - ball[:, None], dim=-1)
         values[:, OTHERS] = torch.where(others, to_ball, torch.full_like(to_ball, math.inf)).amin(dim=1)
-        # Unplaceable starts and matches take a symmetric random start.
-        symmetric = ~legal | (kind == MATCH)
+        # Unplaceable starts, matches and lag episodes take a symmetric random start.
+        symmetric = ~legal | symmetric_kind
         kind[stuck_probe] = MATCH
         rows = torch.nonzero(symmetric).flatten()
         if rows.numel():
@@ -321,7 +338,7 @@ class TeamADR:
                 "probe_knob": knob,
                 "probe_edge": edge,
                 "knob_values": values.float(),
-                "opponent_generation": torch.full((count,), self.opponent_generation, dtype=torch.long),
+                "opponent": opponent,
             },
         )
 
@@ -332,7 +349,7 @@ class TeamADR:
 
         if not episodes:
             return 0
-        current = (episodes["kind"] == PROBE) & (episodes["opponent_generation"] == self.opponent_generation)
+        current = (episodes["kind"] == PROBE) & (episodes["opponent"] == self.opponent_generation)
         moves = 0
         for index, edge, success in zip(
             episodes["probe_knob"][current].tolist(),
@@ -412,6 +429,7 @@ class TeamADR:
             "buffer_count": self._buffer_count.tolist(),
             "buffer_successes": self._buffer_successes.tolist(),
             "opponent_generation": self.opponent_generation,
+            "lag_opponent": self.lag_opponent,
             "generator_state": self.generator.get_state(),
         }
 
@@ -422,4 +440,5 @@ class TeamADR:
         self._buffer_count = torch.tensor(state["buffer_count"], dtype=torch.long)
         self._buffer_successes = torch.tensor(state["buffer_successes"], dtype=torch.long)
         self.opponent_generation = int(state["opponent_generation"])
+        self.lag_opponent = int(state["lag_opponent"])
         self.generator.set_state(state["generator_state"])

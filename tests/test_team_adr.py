@@ -8,10 +8,11 @@ import unittest
 import torch
 
 from robot_soccer.adr import LOWER, UPPER
-from robot_soccer.league import BestPolicyGate, match_scores
+from robot_soccer.league import BestPolicyGate, MatchRecord, match_scores
 from robot_soccer.metrics import initial_geometry
 from robot_soccer.team_adr import (
     BLUE,
+    LAG,
     MATCH,
     OTHERS,
     PARAMETER_INDEX,
@@ -35,17 +36,17 @@ def probe_episodes(knob: str, edge: int, successes: list[bool], generation: int 
         "probe_edge": torch.full((count,), edge),
         "red_goal": torch.tensor(successes),
         "blue_goal": torch.zeros(count, dtype=torch.bool),
-        "opponent_generation": torch.full((count,), generation),
+        "opponent": torch.full((count,), generation),
     }
 
 
-def match_episodes(red: list[bool], blue: list[bool], generation: int = 0) -> dict[str, torch.Tensor]:
+def match_episodes(red: list[bool], blue: list[bool], generation: int = 0, kind: int = MATCH) -> dict[str, torch.Tensor]:
     count = len(red)
     return {
-        "kind": torch.full((count,), MATCH),
+        "kind": torch.full((count,), kind),
         "red_goal": torch.tensor(red),
         "blue_goal": torch.tensor(blue),
-        "opponent_generation": torch.full((count,), generation),
+        "opponent": torch.full((count,), generation),
     }
 
 
@@ -72,6 +73,20 @@ class TeamStartTest(unittest.TestCase):
         self.assertGreater(int((kind[200:] == PROBE).sum()), 70)
         self.assertGreater(int((kind[200:] == MATCH).sum()), 70)
         self.assertTrue(bool((start.tags["advantaged_team"][kind == PROBE] == RED).all()))
+
+    def test_lag_slots_play_symmetric_matches_against_the_snapshot(self) -> None:
+        adr = TeamADR(num_envs=400, num_versus_best_envs=100, num_lag_envs=100, seed=3)
+        adr.opponent_generation, adr.lag_opponent = 2, 450
+        start = adr(torch.arange(400))
+        kind, opponent = start.tags["kind"], start.tags["opponent"]
+        self.assertTrue(bool((kind[:200] == SELFPLAY).all() and (opponent[:200] == -1).all()))
+        self.assertTrue(bool(((kind[200:300] == PROBE) | (kind[200:300] == MATCH)).all()))
+        self.assertTrue(bool((opponent[200:300] == 2).all()))
+        self.assertTrue(bool((kind[300:] == LAG).all() and (opponent[300:] == 450).all()))
+        # Symmetric starts: no attacking team, no knob values.
+        self.assertTrue(bool((start.tags["advantaged_team"][300:] == -1).all()))
+        self.assertTrue(bool(start.tags["knob_values"][300:].isnan().all()))
+        self.assertTrue(bool(start_is_legal(start.robot_xy[300:].double(), start.ball_xy[300:].double()).all()))
 
     def test_the_start_point_is_the_single_robot_start_with_everyone_else_far(self) -> None:
         start = TeamADR(num_envs=200, num_versus_best_envs=0, seed=4)(torch.arange(200))
@@ -177,9 +192,10 @@ class TeamADRTest(unittest.TestCase):
 class BestPolicyGateTest(unittest.TestCase):
     def test_scores(self) -> None:
         episodes = match_episodes([True, False, False], [False, True, False])
-        self.assertEqual(match_scores(episodes, 0), [1.0, 0.0, 0.5])
-        self.assertEqual(match_scores(episodes, 1), [])
-        self.assertEqual(match_scores(probe_episodes("ball_goal_distance_m", UPPER, [True]), 0), [])
+        self.assertEqual(match_scores(episodes, MATCH, 0), [1.0, 0.0, 0.5])
+        self.assertEqual(match_scores(episodes, MATCH, 1), [])
+        self.assertEqual(match_scores(episodes, LAG, 0), [])
+        self.assertEqual(match_scores(probe_episodes("ball_goal_distance_m", UPPER, [True]), MATCH, 0), [])
 
     def test_promotes_only_on_a_full_winning_window(self) -> None:
         gate = BestPolicyGate(window=20, threshold=0.55)
@@ -199,6 +215,22 @@ class BestPolicyGateTest(unittest.TestCase):
         self.assertTrue(math.isclose(gate.mean() or 0.0, 0.5))
         metrics = gate.take_period_metrics()
         self.assertEqual((metrics["wins"], metrics["losses"], metrics["draws"]), (10, 10, 0))
+
+
+class LagRecordTest(unittest.TestCase):
+    def test_the_window_carries_over_when_the_snapshot_advances(self) -> None:
+        lag = MatchRecord(kind=LAG, window=10)
+        lag.set_opponent(0, clear=True)
+        lag.record(match_episodes([True] * 4, [False] * 4, generation=0, kind=LAG))
+        # Matches against the best policy are not lag matches.
+        lag.record(match_episodes([False] * 4, [True] * 4, generation=0, kind=MATCH))
+        self.assertEqual(lag.mean(), 1.0)
+        lag.set_opponent(50, clear=False)
+        # Episodes that started against the previous snapshot are dropped.
+        lag.record(match_episodes([False] * 3, [True] * 3, generation=0, kind=LAG))
+        lag.record(match_episodes([False] * 4, [True] * 4, generation=50, kind=LAG))
+        self.assertEqual(lag.mean(), 0.5)
+        self.assertEqual(lag.take_period_metrics()["matches"], 8)
 
 
 if __name__ == "__main__":

@@ -1,39 +1,36 @@
-"""Warm-starting the 2v2 policy from single-robot weights."""
+"""The Ataraxos KL penalties of the 2v2 PPO."""
 
 from __future__ import annotations
 
 import unittest
 
 import torch
+from torch.distributions import Normal, kl_divergence
 
-from robot_soccer.team_env import OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM
-from robot_soccer.team_train import widen_first_layers
-
-
-def mlp(inputs: int) -> torch.nn.Sequential:
-    return torch.nn.Sequential(torch.nn.Linear(inputs, 16), torch.nn.ELU(), torch.nn.Linear(16, 3))
+from robot_soccer.regularized_ppo import gaussian_kl, magnet_coefficient
 
 
-class WidenTest(unittest.TestCase):
-    def test_widened_policy_plays_like_the_single_robot_policy(self) -> None:
+class GaussianKLTest(unittest.TestCase):
+    def test_matches_torch_reverse_kl(self) -> None:
         torch.manual_seed(0)
-        single = mlp(70)
-        state = {f"actor.{name}": value for name, value in single.state_dict().items()}
-        state.update({f"critic.{name}": value for name, value in single.state_dict().items()})
-        wide_state = widen_first_layers(state, TEAM_OBSERVATION_DIM)
-        wide = mlp(TEAM_OBSERVATION_DIM)
-        wide.load_state_dict({name[len("actor."):]: value for name, value in wide_state.items() if name.startswith("actor.")})
+        mean, other_mean = torch.randn(5, 12), torch.randn(5, 12)
+        std, other_std = torch.rand(5, 12) + 0.1, torch.rand(5, 12) + 0.1
+        expected = kl_divergence(Normal(mean, std), Normal(other_mean, other_std)).sum(dim=-1)
+        torch.testing.assert_close(gaussian_kl(mean, std, other_mean, other_std), expected)
 
-        observation = torch.randn(32, TEAM_OBSERVATION_DIM)
-        single_input = observation[:, :70].clone()
-        # Single-robot training only ever saw zeros in the opponent slot.
-        single_input[:, list(OPPONENT_COLUMNS)] = 0.0
-        torch.testing.assert_close(wide(observation), single(single_input))
-        self.assertEqual(tuple(wide_state["critic.0.weight"].shape), (16, TEAM_OBSERVATION_DIM))
+    def test_zero_only_at_the_reference(self) -> None:
+        mean, std = torch.zeros(3, 12), torch.ones(3, 12)
+        torch.testing.assert_close(gaussian_kl(mean, std, mean, std), torch.zeros(3))
+        # A narrow policy is far from the wide magnet: the penalty grows as
+        # the std shrinks, which is what keeps exploration alive.
+        narrow = gaussian_kl(mean, 0.15 * std, mean, std)
+        wide = gaussian_kl(mean, 0.5 * std, mean, std)
+        self.assertTrue(bool((narrow > wide).all() and (wide > 0).all()))
 
-    def test_a_2v2_state_is_unchanged(self) -> None:
-        state = {"actor.0.weight": torch.ones(4, TEAM_OBSERVATION_DIM), "critic.0.weight": torch.ones(4, TEAM_OBSERVATION_DIM)}
-        self.assertTrue(torch.equal(widen_first_layers(state, TEAM_OBSERVATION_DIM)["actor.0.weight"], state["actor.0.weight"]))
+    def test_magnet_weight_anneals_as_in_ataraxos(self) -> None:
+        self.assertAlmostEqual(magnet_coefficient(1, 0.05, 0.3), 0.05)
+        self.assertAlmostEqual(magnet_coefficient(1000, 0.05, 0.3), 0.05 / 1000**0.3)
+        self.assertAlmostEqual(magnet_coefficient(0, 0.05, 0.3), 0.05)
 
 
 if __name__ == "__main__":

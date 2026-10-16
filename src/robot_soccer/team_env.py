@@ -60,9 +60,6 @@ OBSERVATION_GROUPS = ("policy", "robot_1", "robot_2", "robot_3")
 CONTACT_SENSORS = ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")
 TEAM_EXTRA_FEATURES = 8
 TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
-# Columns of the single-robot observation that describe the opponent (zero
-# in single-robot training): body-frame x, y, vx, vy and presence.
-OPPONENT_COLUMNS = range(60, 65)
 OUTCOMES = ("red_goal", "blue_goal", "boundary", "timeout")
 # A robot touches the ball when the ball's centre is this close to one of
 # its body origins (``TeamSoccerEnv._near_ball``).

@@ -1,19 +1,23 @@
-"""When the learning policy replaces the best policy.
+"""Rolling match records: when the learner replaces the best policy, and
+whether it beats its own past.
 
-The 2v2 trainer keeps one opponent, the best policy so far, which plays
-blue in the versus-best slots (``team_adr``).  Match episodes there start
-symmetric, so a policy of equal strength scores 0.5 on average (win 1,
-draw 0.5, loss 0).  ``BestPolicyGate`` keeps the scores of the last
-``window`` matches against the current best policy; once the window is
-full and its mean reaches ``threshold``, the learner has beaten the best
-policy and becomes it (the trainer copies the weights and calls
-``promote``).  Promotion starts a new generation: matches that began
-against an older best policy are ignored.
+Matches start symmetric (``team_adr.match_starts``), so two equally strong
+policies score 0.5 on average (red's score: win 1, draw 0.5, loss 0).  A
+``MatchRecord`` keeps red's scores in the last ``window`` matches of one
+episode kind against one opponent; episodes tag the opponent they started
+against (``opponent``), and episodes that started against another
+opponent than the current one are ignored.
 
-With the default 400-match window, a learner no better than the best
-policy reaches 0.55 only by chance (about 2 standard errors), so the best
-policy changes when the learner is really stronger, and keeps changing as
-long as the learner keeps improving.
+- ``BestPolicyGate`` (kind ``match``, opponent = best-policy generation):
+  once the window is full and its mean reaches ``threshold``, the learner
+  has beaten the best policy and becomes it (the trainer copies the
+  weights and calls ``promote``, which starts a new generation and an
+  empty window).  With a 400-match window, a learner no better than the
+  best policy reaches 0.55 only by chance (about 2 standard errors).
+- the lag record (kind ``lag``, opponent = the iteration of the snapshot
+  being played): the learner against itself a fixed number of iterations
+  ago, the training-time measure of progress.  Above 0.5 the learner beats
+  its past; the window carries over when the snapshot advances.
 """
 
 from __future__ import annotations
@@ -26,36 +30,78 @@ import torch
 from .team_adr import MATCH
 
 
-def match_scores(episodes: Mapping[str, torch.Tensor], generation: int) -> list[float]:
-    """Red's score in each finished match against best policy
-    ``generation``: 1 win, 0.5 draw (timeout or ball out), 0 loss."""
+def match_scores(episodes: Mapping[str, torch.Tensor], kind: int, opponent: int) -> list[float]:
+    """Red's score in each finished episode of ``kind`` that started
+    against ``opponent``: 1 win, 0.5 draw (timeout or ball out), 0 loss."""
 
     if not episodes:
         return []
-    rows = (episodes["kind"] == MATCH) & (episodes["opponent_generation"] == generation)
+    rows = (episodes["kind"] == kind) & (episodes["opponent"] == opponent)
     score = 0.5 + 0.5 * episodes["red_goal"].float() - 0.5 * episodes["blue_goal"].float()
     return score[rows].tolist()
 
 
-class BestPolicyGate:
-    """Rolling match record against the current best policy."""
+class MatchRecord:
+    """Red's rolling match score against the current opponent."""
 
-    def __init__(self, *, window: int = 400, threshold: float = 0.55) -> None:
-        if window < 1 or not 0.5 <= threshold <= 1.0:
-            raise ValueError("need window >= 1 and 0.5 <= threshold <= 1")
+    def __init__(self, *, kind: int, window: int = 400) -> None:
+        if window < 1:
+            raise ValueError("window must be positive")
+        self.kind = int(kind)
         self.window = int(window)
-        self.threshold = float(threshold)
-        self.generation = 0
+        self.opponent = 0
         self._scores: deque[float] = deque(maxlen=self.window)
         self._period: list[float] = []
 
     def record(self, episodes: Mapping[str, torch.Tensor]) -> None:
-        scores = match_scores(episodes, self.generation)
+        scores = match_scores(episodes, self.kind, self.opponent)
         self._scores.extend(scores)
         self._period.extend(scores)
 
+    def set_opponent(self, opponent: int, *, clear: bool) -> None:
+        """Play ``opponent`` from now on; ``clear`` empties the window."""
+
+        self.opponent = int(opponent)
+        if clear:
+            self._scores.clear()
+
     def mean(self) -> float | None:
         return sum(self._scores) / len(self._scores) if self._scores else None
+
+    def take_period_metrics(self) -> dict[str, Any]:
+        period = self._period
+        self._period = []
+        return {
+            "opponent": self.opponent,
+            "matches": len(period),
+            "wins": sum(1 for score in period if score == 1.0),
+            "draws": sum(1 for score in period if score == 0.5),
+            "losses": sum(1 for score in period if score == 0.0),
+            "window_matches": len(self._scores),
+            "window_score": self.mean(),
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"opponent": self.opponent, "scores": list(self._scores)}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        self.opponent = int(state["opponent"])
+        self._scores = deque(state["scores"], maxlen=self.window)
+
+
+class BestPolicyGate(MatchRecord):
+    """The match record against the best policy; ``opponent`` is its
+    generation."""
+
+    def __init__(self, *, window: int = 400, threshold: float = 0.55) -> None:
+        if not 0.5 <= threshold <= 1.0:
+            raise ValueError("need 0.5 <= threshold <= 1")
+        super().__init__(kind=MATCH, window=window)
+        self.threshold = float(threshold)
+
+    @property
+    def generation(self) -> int:
+        return self.opponent
 
     def ready(self) -> bool:
         """Whether the learner has beaten the best policy."""
@@ -66,26 +112,5 @@ class BestPolicyGate:
     def promote(self) -> int:
         """Start the next generation (the learner is now the best policy)."""
 
-        self.generation += 1
-        self._scores.clear()
-        return self.generation
-
-    def take_period_metrics(self) -> dict[str, Any]:
-        period = self._period
-        self._period = []
-        return {
-            "generation": self.generation,
-            "matches": len(period),
-            "wins": sum(1 for score in period if score == 1.0),
-            "draws": sum(1 for score in period if score == 0.5),
-            "losses": sum(1 for score in period if score == 0.0),
-            "window_matches": len(self._scores),
-            "window_score": self.mean(),
-        }
-
-    def state_dict(self) -> dict[str, Any]:
-        return {"generation": self.generation, "scores": list(self._scores)}
-
-    def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        self.generation = int(state["generation"])
-        self._scores = deque(state["scores"], maxlen=self.window)
+        self.set_opponent(self.opponent + 1, clear=True)
+        return self.opponent

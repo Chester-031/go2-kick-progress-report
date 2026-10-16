@@ -4,10 +4,11 @@
 
 RUN_DIR holds the run's segment directories (``seg-*``, each with a
 ``metrics.jsonl``) or is itself one segment.  Later segments win where
-iterations overlap.  One figure, six panels: ADR frontiers, the best-policy
-generation with the rolling match score that promotes the learner, match
-results against the best policy, self-play and probe goal rates, episode
-length and falls, and throughput.
+iterations overlap.  One figure, six panels: ADR ranges, progress (the
+learner's rolling match score against its lagged self and against the best
+policy, and the best-policy generation), match results against the lagged
+self, self-play and probe goal rates, episode length and falls, and
+throughput.
 """
 
 from __future__ import annotations
@@ -67,23 +68,31 @@ def main() -> None:
     axis.set_title("ADR ranges (0 = knob minimum, 1 = maximum; dashed: low edge)")
     axis.legend(fontsize=7)
 
+    # Runs before the lag slots existed judge the learner against the best policy only.
+    judge = "lag" if "lag" in records[-1] else "gate"
     axis = axes[0, 1]
-    axis.plot(iteration, [record["gate"]["generation"] for record in records], color="black", label="generation")
-    axis.set_ylabel("best-policy generation")
+    if judge == "lag":
+        axis.plot(iteration, [record["lag"]["window_score"] for record in records], color="tab:green",
+                  label="vs itself lagged (rolling)")
+    axis.plot(iteration, [record["gate"]["window_score"] for record in records], color="tab:red", alpha=0.6,
+              label="vs best policy (rolling)")
+    axis.axhline(0.5, color="gray", linestyle=":")
+    axis.set_ylabel("learner's match score")
+    axis.legend(fontsize=8, loc="lower left")
     twin = axis.twinx()
-    twin.plot(iteration, [record["gate"]["window_score"] for record in records], color="tab:red", alpha=0.6)
-    twin.axhline(0.55, color="tab:red", linestyle=":")
-    twin.set_ylabel("rolling match score vs best", color="tab:red")
-    axis.set_title("Best policy")
+    twin.plot(iteration, [record["gate"].get("generation", record["gate"].get("opponent")) for record in records],
+              color="black")
+    twin.set_ylabel("best-policy generation")
+    axis.set_title("Progress: match score (0.5 = even) and best-policy generation")
 
     axis = axes[1, 0]
     for outcome in ("wins", "draws", "losses"):
         share = [
-            record["gate"][outcome] / record["gate"]["matches"] if record["gate"]["matches"] else None
+            record[judge][outcome] / record[judge]["matches"] if record[judge]["matches"] else None
             for record in records
         ]
         axis.plot(iteration, smooth(share, args.smooth), label=outcome)
-    axis.set_title("Learner's matches against the best policy")
+    axis.set_title("Learner's matches against " + ("its lagged self" if judge == "lag" else "the best policy"))
     axis.legend(fontsize=8)
 
     axis = axes[1, 1]

@@ -435,6 +435,11 @@ def run(args: argparse.Namespace) -> int:
                 "magnet_coef": algorithm.magnet_coef,
                 "learning_rate": float(algorithm.learning_rate),
                 "action_std": float(policy.std.mean()),
+                # Robot-steps since this process started where a blow-up guard bit.
+                "blowup_guards": {
+                    "regularizer_floor_hits": env.regularizer_floor_hits,
+                    "observation_clips": env.observation_clips,
+                },
                 "timing": {
                     "rollout_seconds": rollout_seconds,
                     "update_seconds": update_seconds,

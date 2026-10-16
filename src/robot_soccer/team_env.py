@@ -67,6 +67,14 @@ OUTCOMES = ("red_goal", "blue_goal", "boundary", "timeout")
 # A robot touches the ball when the ball's centre is this close to one of
 # its body origins (``TeamSoccerEnv._near_ball``).
 TOUCH_DISTANCE_M = 0.21
+# Guards against a physics blow-up (robots colliding can spike a joint's
+# acceleration and velocity by orders of magnitude for a tick).  The motion
+# penalty of a normal step is at most about 0.3 per robot, a goal is 1; one
+# blow-up tick cost about -600 and sent PPO's value loss to infinity
+# (velocity pilot, iteration 1517).  Both bounds only touch such ticks, and
+# the environment counts how often they bite.
+REGULARIZER_FLOOR = -1.0
+OBSERVATION_LIMIT = 100.0
 # Stock Go2 regularizer weights (per second; times the 0.02 s step).
 TORQUE_WEIGHT = -2.0e-4
 JOINT_ACCELERATION_WEIGHT = -2.5e-7
@@ -116,6 +124,9 @@ class TeamSoccerEnv:
         self.shaping_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.regularizer_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.reset_tags: dict[str, torch.Tensor] = {}
+        # Robot-steps where a blow-up guard bit, since construction.
+        self.regularizer_floor_hits = 0
+        self.observation_clips = 0
         self._reset_idx(torch.arange(n, device=self.device))
         self.observation = self._observe()
 
@@ -242,7 +253,9 @@ class TeamSoccerEnv:
             ),
             dim=1,
         )
-        return torch.cat((single, extra), dim=1).reshape(n, NUM_ROBOTS, TEAM_OBSERVATION_DIM)
+        observation = torch.cat((single, extra), dim=1).reshape(n, NUM_ROBOTS, TEAM_OBSERVATION_DIM)
+        self.observation_clips += int((observation.abs() > OBSERVATION_LIMIT).any(dim=2).sum())
+        return observation.clamp(-OBSERVATION_LIMIT, OBSERVATION_LIMIT)
 
     # ------------------------------------------------------------------- step
     @torch.inference_mode(False)
@@ -288,6 +301,8 @@ class TeamSoccerEnv:
         shaping, _ = self.shaping(before, self._shaping_state(after_robot, ball_xy), terminal)
         shaping = shaping.reshape(n, NUM_ROBOTS)
         regularizer = self._regularizers()
+        self.regularizer_floor_hits += int((regularizer < REGULARIZER_FLOOR).sum())
+        regularizer = regularizer.clamp(min=REGULARIZER_FLOOR)
         red_score = red_goal.float() - blue_goal.float()
         goal_reward = torch.where(self.is_red[None, :], red_score[:, None], -red_score[:, None])
         reward = goal_reward + shaping + regularizer

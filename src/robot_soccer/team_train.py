@@ -20,6 +20,12 @@ environments come in three kinds of slot (``team_adr``):
   its past self) is how training is judged.  Snapshots are taken every
   ``--snapshot-interval`` iterations.
 
+With ``--opponent-checkpoint`` the versus slots play that frozen checkpoint
+instead of the best policy (its mean action; no promotions), and the match
+record there is the learner's score against it: the hyperparameter-tuning
+setup.  A single-robot checkpoint (70 inputs) sees the first 70 features of
+the 2v2 observation with its opponent slot zeroed, as in its own training.
+
 Only red's transitions train in versus-best and lag slots.  Each PPO
 iteration collects ``--steps-per-env`` steps in every environment, feeding
 finished episodes to ADR and the match records as they finish, then runs
@@ -68,6 +74,10 @@ DEFAULTS = {
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--resume", type=Path, help="continue the 2v2 run that wrote this checkpoint")
+    parser.add_argument("--control", choices=("position", "velocity"), default="position")
+    parser.add_argument(
+        "--opponent-checkpoint", type=Path, help="play this frozen policy in the versus slots instead of the best policy"
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--num-versus-best-envs", type=int, help="default: a quarter of --num-envs")
@@ -98,6 +108,29 @@ def _write_json(path: Path, value: Mapping[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_bytes((json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     temporary.replace(path)
+
+
+def frozen_actor(path: Path, device: str) -> tuple[Any, int]:
+    """The mean-action actor of a policy checkpoint (single-robot or 2v2)
+    as a plain ``nn.Sequential`` (ELU between layers, as RSL-RL builds it),
+    and how many observation features it reads."""
+
+    import torch
+    from torch import nn
+
+    state = torch.load(path, map_location=device, weights_only=True)["model_state_dict"]
+    indices = sorted(int(name.split(".")[1]) for name in state if name.startswith("actor.") and name.endswith(".weight"))
+    layers: list[nn.Module] = []
+    for position, index in enumerate(indices):
+        weight = state[f"actor.{index}.weight"]
+        layer = nn.Linear(weight.shape[1], weight.shape[0])
+        layer.weight.data.copy_(weight)
+        layer.bias.data.copy_(state[f"actor.{index}.bias"])
+        layers.append(layer)
+        if position < len(indices) - 1:
+            layers.append(nn.ELU())
+    actor = nn.Sequential(*layers).to(device).eval()
+    return actor, int(state[f"actor.{indices[0]}.weight"].shape[1])
 
 
 def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
@@ -144,13 +177,13 @@ def run(args: argparse.Namespace) -> int:
 
     from isaaclab.envs import ManagerBasedRLEnv
 
-    from .config import DIRECT_JOINT_TRAINING
+    from .config import DIRECT_JOINT_TRAINING, POLICY_OBSERVATION_DIM
     from .league import BestPolicyGate, MatchRecord
     from .regularized_ppo import RegularizedPPO, magnet_coefficient
     from .runtime import policy_module, prepare_output_directory, runner_config
     from .shaping import PotentialShaping, ShapingWeights
     from .team_adr import LAG, TeamADR
-    from .team_env import TEAM_OBSERVATION_DIM, TeamSoccerEnv
+    from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TeamSoccerEnv
     from .team_env_cfg import team_soccer_env_cfg
 
     settings = dataclasses.replace(
@@ -164,8 +197,8 @@ def run(args: argparse.Namespace) -> int:
     versus = num_envs // 4 if args.num_versus_best_envs is None else args.num_versus_best_envs
     lagged_envs = num_envs // 4 if args.num_lag_envs is None else args.num_lag_envs
     selfplay = num_envs - versus - lagged_envs
-    if min(versus, lagged_envs, selfplay) < 1:
-        raise ValueError("every kind of slot needs at least one environment")
+    if min(versus, selfplay) < 1 or lagged_envs < 0:
+        raise ValueError("need self-play and versus-best environments (lag slots may be 0)")
     if args.lag_iterations % args.snapshot_interval:
         raise ValueError("--lag-iterations must be a multiple of --snapshot-interval")
     learner_rows = 4 * selfplay + 2 * (versus + lagged_envs)
@@ -193,7 +226,9 @@ def run(args: argparse.Namespace) -> int:
         lag.load_state_dict(resumed["lag_state"])
     first_iteration = 1 if resumed is None else int(resumed["iter"]) + 1
 
-    scene = ManagerBasedRLEnv(cfg=team_soccer_env_cfg(num_envs=num_envs, seed=args.seed, device=args.device))
+    scene = ManagerBasedRLEnv(
+        cfg=team_soccer_env_cfg(control=args.control, num_envs=num_envs, seed=args.seed, device=args.device)
+    )
     env = TeamSoccerEnv(
         scene=scene,
         reset_sampler=adr,
@@ -213,6 +248,24 @@ def run(args: argparse.Namespace) -> int:
     def blue(value: torch.Tensor, rows: slice) -> TensorDict:
         observation = value[rows, 2:].reshape(-1, *value.shape[2:])
         return TensorDict({"policy": observation}, batch_size=[observation.shape[0]], device=device)
+
+    frozen = None
+    if args.opponent_checkpoint is not None:
+        frozen, frozen_inputs = frozen_actor(args.opponent_checkpoint, args.device)
+        if frozen_inputs not in (POLICY_OBSERVATION_DIM, TEAM_OBSERVATION_DIM):
+            raise ValueError(f"opponent checkpoint reads {frozen_inputs} features")
+
+    def versus_action(value: torch.Tensor) -> torch.Tensor:
+        """Blue's actions in the versus slots: the best policy's samples, or
+        the frozen checkpoint's mean action."""
+
+        if frozen is None:
+            return best.act(blue(value, best_rows))
+        observation = value[best_rows, 2:, :frozen_inputs].reshape(-1, frozen_inputs)
+        if frozen_inputs == POLICY_OBSERVATION_DIM:
+            observation = observation.clone()
+            observation[:, SINGLE_ROBOT_OPPONENT_COLUMNS] = 0.0
+        return frozen(observation)
 
     class LearnerView:
         """What the RSL-RL runner sees: the learner's rows."""
@@ -286,6 +339,8 @@ def run(args: argparse.Namespace) -> int:
             "selfplay_envs": selfplay,
             "versus_best_envs": versus,
             "lag_envs": lagged_envs,
+            "control": args.control,
+            "versus_opponent": "best policy" if frozen is None else f"frozen {args.opponent_checkpoint}",
             "learner_rows": learner_rows,
             "observation_dim": TEAM_OBSERVATION_DIM,
         },
@@ -323,8 +378,10 @@ def run(args: argparse.Namespace) -> int:
                     action = torch.empty(num_envs, 4, 12, device=device)
                     action[:selfplay] = learner_action[: 4 * selfplay].reshape(selfplay, 4, 12)
                     action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + lagged_envs, 2, 12)
-                    action[best_rows, 2:] = best.act(blue(env.observation, best_rows)).reshape(versus, 2, 12)
-                    action[lag_rows, 2:] = lagged.act(blue(env.observation, lag_rows)).reshape(lagged_envs, 2, 12)
+                    action[best_rows, 2:] = versus_action(env.observation).reshape(versus, 2, 12)
+                    if lagged_envs:
+                        lagged_action = lagged.act(blue(env.observation, lag_rows))
+                        action[lag_rows, 2:] = lagged_action.reshape(lagged_envs, 2, 12)
                     next_observation, reward, done, extras = env.step(action)
                     observation = TensorDict(
                         {"policy": learner(next_observation)}, batch_size=[learner_rows], device=device
@@ -348,7 +405,7 @@ def run(args: argparse.Namespace) -> int:
             update_seconds = time.perf_counter() - update_started
 
             promoted = False
-            if gate.ready():
+            if frozen is None and gate.ready():
                 best.load_state_dict(policy.state_dict())
                 generation = gate.promote()
                 adr.new_opponent(generation)

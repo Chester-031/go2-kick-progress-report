@@ -55,11 +55,14 @@ from .team_adr import NUM_ROBOTS, ROBOT_TEAM, TeamStart
 # Names of each robot's scene entities, in robot order (``team_env_cfg``).
 ROBOT_ASSETS = ("robot", "robot_1", "robot_2", "robot_3")
 ROBOT_PRIMS = ("Robot", "Robot_1", "Robot_2", "Robot_3")
-ACTION_TERMS = ("joint_pos", "joint_pos_1", "joint_pos_2", "joint_pos_3")
 OBSERVATION_GROUPS = ("policy", "robot_1", "robot_2", "robot_3")
 CONTACT_SENSORS = ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")
 TEAM_EXTRA_FEATURES = 8
 TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
+# Columns of the single-robot observation that describe its opponent (body
+# x, y, vx, vy, present): always zero in single-robot training, so a frozen
+# single-robot policy playing here is shown zeros there.
+SINGLE_ROBOT_OPPONENT_COLUMNS = slice(60, 65)
 OUTCOMES = ("red_goal", "blue_goal", "boundary", "timeout")
 # A robot touches the ball when the ball's centre is this close to one of
 # its body origins (``TeamSoccerEnv._near_ball``).

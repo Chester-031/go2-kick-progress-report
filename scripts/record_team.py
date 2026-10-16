@@ -25,6 +25,7 @@ from pathlib import Path
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--control", choices=("position", "velocity"), default="position")
     parser.add_argument("--red", type=Path, required=True)
     parser.add_argument("--blue", type=Path, help="default: --red")
     parser.add_argument("--red-label", default="red")
@@ -56,7 +57,9 @@ def main() -> None:
 
     # Every slot is a versus slot and no episode probes: all match starts.
     adr = TeamADR(num_envs=args.num_envs, num_versus_best_envs=args.num_envs, probe_share=0.0, seed=args.seed)
-    scene = ManagerBasedRLEnv(cfg=team_soccer_env_cfg(num_envs=args.num_envs, seed=args.seed, device=args.device))
+    scene = ManagerBasedRLEnv(
+        cfg=team_soccer_env_cfg(control=args.control, num_envs=args.num_envs, seed=args.seed, device=args.device)
+    )
     env = TeamSoccerEnv(scene=scene, reset_sampler=adr, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))
     rows = args.num_envs * 2
 

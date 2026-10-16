@@ -1,12 +1,14 @@
 """Isaac Lab scene for 2v2 soccer: four Go2s on the soccer field.
 
 Extends the single-robot direct-joint scene (``direct_env_cfg``, position
-control) to four robots: ``robot`` (prim ``Robot``) and ``robot_1`` to
-``robot_3`` (prims ``Robot_1`` to ``Robot_3``), the same asset, actuators
-and startup randomization (friction, base mass) each.  Each robot has
+or velocity control) to four robots: ``robot`` (prim ``Robot``) and
+``robot_1`` to ``robot_3`` (prims ``Robot_1`` to ``Robot_3``), the same
+asset, actuators and startup randomization (friction, base mass) each.
+Each robot has
 
-- its own joint-position action term (``joint_pos``, ``joint_pos_1``, ...),
-  so the scene takes ``[N, 48]`` actions, 12 per robot in robot order;
+- its own copy of the control's joint action term (``joint_pos`` or
+  ``joint_vel``, then ``..._1`` to ``..._3``), so the scene takes
+  ``[N, 48]`` actions, 12 per robot in robot order;
 - its own copy of the stock 48-D proprioceptive observation group
   (``policy``, ``robot_1``, ...), noise included, with its own last action;
 - a contact sensor on its base (falls).
@@ -31,7 +33,7 @@ from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 
 from .direct_env_cfg import DirectSoccerEnvCfg
-from .team_env import ACTION_TERMS, CONTACT_SENSORS, OBSERVATION_GROUPS, ROBOT_ASSETS, ROBOT_PRIMS
+from .team_env import CONTACT_SENSORS, OBSERVATION_GROUPS, ROBOT_ASSETS, ROBOT_PRIMS
 
 # Where each robot spawns before the first reset moves it (apart, so that
 # nothing overlaps when physics starts).
@@ -42,18 +44,22 @@ _ASSET_TERMS = ("base_lin_vel", "base_ang_vel", "projected_gravity", "joint_pos"
 
 @configclass
 class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
-    """Four position-controlled Go2s, a ball and the soccer field."""
+    """Four Go2s, a ball and the soccer field; ``control`` (position or
+    velocity joint targets) as in the single-robot scene, for every robot."""
 
     control: str = "position"
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.control != "position":
-            raise ValueError("the 2v2 scene uses position control")
         base_robot = self.scene.robot
         base_group = self.observations.policy
+        # The single-robot scene's action term (its actuator gains already
+        # set for the control), copied for each robot.
+        base_term = "joint_pos" if self.control == "position" else "joint_vel"
+        base_action = getattr(self.actions, base_term)
+        action_terms = (base_term, *(f"{base_term}_{index}" for index in range(1, len(ROBOT_ASSETS))))
         for index, (asset, prim, action, group, sensor) in enumerate(
-            zip(ROBOT_ASSETS, ROBOT_PRIMS, ACTION_TERMS, OBSERVATION_GROUPS, CONTACT_SENSORS)
+            zip(ROBOT_ASSETS, ROBOT_PRIMS, action_terms, OBSERVATION_GROUPS, CONTACT_SENSORS)
         ):
             x, y = SPAWN_XY[index]
             robot = base_robot.replace(
@@ -67,7 +73,7 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
                 ContactSensorCfg(prim_path=f"{{ENV_REGEX_NS}}/{prim}/base", history_length=3, update_period=self.sim.dt),
             )
             if index:
-                setattr(self.actions, action, self.actions.joint_pos.replace(asset_name=asset))
+                setattr(self.actions, action, base_action.replace(asset_name=asset))
                 setattr(self.observations, group, deepcopy(base_group))
                 for name in ("physics_material", "add_base_mass"):
                     term = deepcopy(getattr(self.events, name))
@@ -86,10 +92,10 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
         self.sim.physx.gpu_max_rigid_patch_count = 4 * 10 * 2**15
 
 
-def team_soccer_env_cfg(*, num_envs: int, seed: int, device: str) -> TeamSoccerEnvCfg:
+def team_soccer_env_cfg(*, control: str, num_envs: int, seed: int, device: str) -> TeamSoccerEnvCfg:
     """The 2v2 scene config for one training run."""
 
-    cfg = TeamSoccerEnvCfg()
+    cfg = TeamSoccerEnvCfg(control=control)
     cfg.scene.num_envs = int(num_envs)
     cfg.seed = int(seed)
     cfg.sim.device = device

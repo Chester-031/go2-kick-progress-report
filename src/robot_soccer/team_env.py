@@ -56,7 +56,7 @@ ROBOT_ASSETS = ("robot", "robot_1", "robot_2", "robot_3")
 ROBOT_PRIMS = ("Robot", "Robot_1", "Robot_2", "Robot_3")
 ACTION_TERMS = ("joint_pos", "joint_pos_1", "joint_pos_2", "joint_pos_3")
 OBSERVATION_GROUPS = ("policy", "robot_1", "robot_2", "robot_3")
-BASE_SENSORS = ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")
+CONTACT_SENSORS = ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")
 TEAM_EXTRA_FEATURES = 8
 TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
 # Columns of the single-robot observation that describe the opponent (zero
@@ -87,11 +87,14 @@ class TeamSoccerEnv:
         self.num_envs = int(scene.num_envs)
         self.robots = [scene.scene[name] for name in ROBOT_ASSETS]
         self.ball = scene.scene["ball"]
-        self.ball_contact = scene.scene["robot_ball_contact"]
-        self.base_contacts = [scene.scene[name] for name in BASE_SENSORS]
-        for robot in self.robots:
-            if tuple(robot.body_names) != ROBOT_BODY_NAMES:
-                raise RuntimeError(f"robot body order changed: {robot.body_names}")
+        self.contacts = [scene.scene[name] for name in CONTACT_SENSORS]
+        for sensor in self.contacts:
+            if sorted(sensor.body_names) != sorted(ROBOT_BODY_NAMES):
+                raise RuntimeError(f"robot contact sensor bodies changed: {sensor.body_names}")
+            if int(sensor.contact_physx_view.filter_count) != 1:
+                raise RuntimeError("each robot contact sensor must be filtered by the ball alone")
+        # Where the base is in each sensor's body order.
+        self.base_body = [list(sensor.body_names).index("base") for sensor in self.contacts]
         self.step_dt = float(scene.step_dt)
         self.max_episode_length = round(episode_seconds / self.step_dt)
         self.reset_sampler = reset_sampler
@@ -185,8 +188,7 @@ class TeamSoccerEnv:
         self.regularizer_return[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
-        self.ball_contact.reset(ids)
-        for sensor in self.base_contacts:
+        for sensor in self.contacts:
             sensor.reset(ids)
 
     # ------------------------------------------------------------ observation
@@ -261,8 +263,8 @@ class TeamSoccerEnv:
         self.touched |= contact
         base_force = torch.stack(
             [
-                torch.linalg.vector_norm(sensor.data.net_forces_w_history[:, :, 0], dim=-1).amax(dim=1)
-                for sensor in self.base_contacts
+                torch.linalg.vector_norm(sensor.data.net_forces_w_history[:, :, base], dim=-1).amax(dim=1)
+                for sensor, base in zip(self.contacts, self.base_body)
             ],
             dim=1,
         )
@@ -321,15 +323,14 @@ class TeamSoccerEnv:
         return self.observation, reward, done, {"episodes": episodes}
 
     def _ball_contact_force(self) -> torch.Tensor:
-        """``[N,4]`` each robot's largest contact force on the ball over
-        the last tick (every substep when the sensor keeps a history)."""
+        """``[N,4]`` each robot's largest contact force with the ball,
+        over its bodies (at the last physics substep: Isaac Lab 2.0 keeps
+        no history of filtered forces)."""
 
-        data = self.ball_contact.data
-        history = getattr(data, "force_matrix_w_history", None)
-        if history is None:
-            history = data.force_matrix_w.unsqueeze(1)
-        force = torch.linalg.vector_norm(history, dim=-1).amax(dim=(1, 2))  # [N, 4 * bodies]
-        return force.reshape(self.num_envs, NUM_ROBOTS, len(ROBOT_BODY_NAMES)).amax(dim=2)
+        return torch.stack(
+            [torch.linalg.vector_norm(sensor.data.force_matrix_w, dim=-1).amax(dim=(1, 2)) for sensor in self.contacts],
+            dim=1,
+        )
 
     def _regularizers(self) -> torch.Tensor:
         """``[N,4]`` the stock motion regularizers of the last step."""

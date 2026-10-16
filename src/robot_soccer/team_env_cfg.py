@@ -9,12 +9,15 @@ and startup randomization (friction, base mass) each.  Each robot has
   so the scene takes ``[N, 48]`` actions, 12 per robot in robot order;
 - its own copy of the stock 48-D proprioceptive observation group
   (``policy``, ``robot_1``, ...), noise included, with its own last action;
-- a contact sensor on its base (falls).
+- a contact sensor on all its bodies, filtered by the ball: its net forces
+  tell when the base is on the ground (falls), its filtered forces when the
+  robot touches the ball.
 
-The ball's contact sensor is filtered by every body of every robot, robot
-by robot in ``ROBOT_PRIMS`` order, so each robot's touches can be told
-apart.  The scene keeps no reward terms: the 2v2 environment
-(``team_env``) computes the stock motion regularizers per robot itself.
+One filter per robot body replaces the single-robot scene's ball sensor
+filtered by every robot body (76 filters per environment with four
+robots), under which Isaac Sim 4.5 often hung or crashed at startup.  The
+scene keeps no reward terms: the 2v2 environment (``team_env``) computes
+the stock motion regularizers per robot itself.
 
 Importing this module needs Isaac Lab (launch the app first).
 """
@@ -27,9 +30,8 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 
-from .contact import ROBOT_BODY_NAMES
 from .direct_env_cfg import DirectSoccerEnvCfg
-from .team_env import ACTION_TERMS, BASE_SENSORS, OBSERVATION_GROUPS, ROBOT_ASSETS, ROBOT_PRIMS
+from .team_env import ACTION_TERMS, CONTACT_SENSORS, OBSERVATION_GROUPS, ROBOT_ASSETS, ROBOT_PRIMS
 
 # Where each robot spawns before the first reset moves it (apart, so that
 # nothing overlaps when physics starts).
@@ -51,7 +53,7 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
         base_robot = self.scene.robot
         base_group = self.observations.policy
         for index, (asset, prim, action, group, sensor) in enumerate(
-            zip(ROBOT_ASSETS, ROBOT_PRIMS, ACTION_TERMS, OBSERVATION_GROUPS, BASE_SENSORS)
+            zip(ROBOT_ASSETS, ROBOT_PRIMS, ACTION_TERMS, OBSERVATION_GROUPS, CONTACT_SENSORS)
         ):
             x, y = SPAWN_XY[index]
             robot = base_robot.replace(
@@ -62,7 +64,12 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
             setattr(
                 self.scene,
                 sensor,
-                ContactSensorCfg(prim_path=f"{{ENV_REGEX_NS}}/{prim}/base", history_length=3, update_period=self.sim.dt),
+                ContactSensorCfg(
+                    prim_path=f"{{ENV_REGEX_NS}}/{prim}/.*",
+                    history_length=3,
+                    update_period=self.sim.dt,
+                    filter_prim_paths_expr=["{ENV_REGEX_NS}/SoccerBall"],
+                ),
             )
             if index:
                 setattr(self.actions, action, self.actions.joint_pos.replace(asset_name=asset))
@@ -76,13 +83,7 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
                 getattr(observations, name).params = {"asset_cfg": SceneEntityCfg(asset)}
             observations.actions.params = {"action_name": action}
 
-        self.scene.robot_ball_contact = ContactSensorCfg(
-            prim_path="{ENV_REGEX_NS}/SoccerBall",
-            history_length=self.decimation,
-            filter_prim_paths_expr=[
-                f"{{ENV_REGEX_NS}}/{prim}/{body}" for prim in ROBOT_PRIMS for body in ROBOT_BODY_NAMES
-            ],
-        )
+        self.scene.robot_ball_contact = None
         # The environment computes the motion regularizers per robot.
         for name in self.rewards.__dataclass_fields__:
             setattr(self.rewards, name, None)

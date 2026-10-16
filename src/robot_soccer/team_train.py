@@ -47,7 +47,11 @@ from typing import Any, Mapping
 DEFAULTS = {
     "gamma": 0.9968,
     "lam": 0.955,
-    "learning_rate": 1.13e-3,
+    # Where the adaptive schedule starts: a fresh Adam's first steps move
+    # every weight by about the learning rate, which at the tuned 1.13e-3
+    # wrecks a warm-started policy in the first update; from 1e-5 the
+    # schedule climbs to its working rate within an iteration.
+    "learning_rate": 1.0e-5,
     "schedule": "adaptive",
     "desired_kl": 0.0104,
     "entropy_coef": 0.00186,
@@ -202,9 +206,6 @@ def run(args: argparse.Namespace) -> int:
         reset_sampler=adr,
         shaping=PotentialShaping(ShapingWeights(), gamma=settings.gamma),
     )
-    filters = int(env.ball_contact.contact_physx_view.filter_count)
-    if filters != 4 * 19:
-        raise RuntimeError(f"ball contact sensor has {filters} filter bodies, expected 76")
     device = env.device
 
     def learner(value: torch.Tensor) -> torch.Tensor:

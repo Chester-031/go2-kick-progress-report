@@ -4,9 +4,9 @@ whether it beats its own past.
 Matches start symmetric (``team_adr.match_starts``), so two equally strong
 policies score 0.5 on average (red's score: win 1, draw 0.5, loss 0).  A
 ``MatchRecord`` keeps red's scores in the last ``window`` matches of one
-episode kind against one opponent; episodes tag the opponent they started
-against (``opponent``), and episodes that started against another
-opponent than the current one are ignored.
+episode kind.  Episodes tag the opponent they started against
+(``opponent``); with ``current_opponent_only`` the record ignores episodes
+that started against another opponent than the current one.
 
 - ``BestPolicyGate`` (kind ``match``, opponent = best-policy generation):
   once the window is full and its mean reaches ``threshold``, the learner
@@ -17,7 +17,11 @@ opponent than the current one are ignored.
 - the lag record (kind ``lag``, opponent = the iteration of the snapshot
   being played): the learner against itself a fixed number of iterations
   ago, the training-time measure of progress.  Above 0.5 the learner beats
-  its past; the window carries over when the snapshot advances.
+  its past; the window carries over when the snapshot advances.  It counts
+  every lag match: the snapshot advances every 50 iterations (1200 steps)
+  and a match lasts up to 1000, so dropping matches that straddle an
+  advance would mostly drop long ones (draws) and bias the score, while
+  the snapshots on either side differ little.
 """
 
 from __future__ import annotations
@@ -30,13 +34,16 @@ import torch
 from .team_adr import MATCH
 
 
-def match_scores(episodes: Mapping[str, torch.Tensor], kind: int, opponent: int) -> list[float]:
+def match_scores(episodes: Mapping[str, torch.Tensor], kind: int, opponent: int | None) -> list[float]:
     """Red's score in each finished episode of ``kind`` that started
-    against ``opponent``: 1 win, 0.5 draw (timeout or ball out), 0 loss."""
+    against ``opponent`` (any opponent if None): 1 win, 0.5 draw (timeout or
+    ball out), 0 loss."""
 
     if not episodes:
         return []
-    rows = (episodes["kind"] == kind) & (episodes["opponent"] == opponent)
+    rows = episodes["kind"] == kind
+    if opponent is not None:
+        rows &= episodes["opponent"] == opponent
     score = 0.5 + 0.5 * episodes["red_goal"].float() - 0.5 * episodes["blue_goal"].float()
     return score[rows].tolist()
 
@@ -44,17 +51,18 @@ def match_scores(episodes: Mapping[str, torch.Tensor], kind: int, opponent: int)
 class MatchRecord:
     """Red's rolling match score against the current opponent."""
 
-    def __init__(self, *, kind: int, window: int = 400) -> None:
+    def __init__(self, *, kind: int, window: int = 400, current_opponent_only: bool) -> None:
         if window < 1:
             raise ValueError("window must be positive")
         self.kind = int(kind)
         self.window = int(window)
+        self.current_opponent_only = bool(current_opponent_only)
         self.opponent = 0
         self._scores: deque[float] = deque(maxlen=self.window)
         self._period: list[float] = []
 
     def record(self, episodes: Mapping[str, torch.Tensor]) -> None:
-        scores = match_scores(episodes, self.kind, self.opponent)
+        scores = match_scores(episodes, self.kind, self.opponent if self.current_opponent_only else None)
         self._scores.extend(scores)
         self._period.extend(scores)
 
@@ -96,7 +104,7 @@ class BestPolicyGate(MatchRecord):
     def __init__(self, *, window: int = 400, threshold: float = 0.55) -> None:
         if not 0.5 <= threshold <= 1.0:
             raise ValueError("need 0.5 <= threshold <= 1")
-        super().__init__(kind=MATCH, window=window)
+        super().__init__(kind=MATCH, window=window, current_opponent_only=True)
         self.threshold = float(threshold)
 
     @property

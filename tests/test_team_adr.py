@@ -219,18 +219,19 @@ class BestPolicyGateTest(unittest.TestCase):
 
 class LagRecordTest(unittest.TestCase):
     def test_the_window_carries_over_when_the_snapshot_advances(self) -> None:
-        lag = MatchRecord(kind=LAG, window=10)
+        lag = MatchRecord(kind=LAG, window=10, current_opponent_only=False)
         lag.set_opponent(0, clear=True)
-        lag.record(match_episodes([True] * 4, [False] * 4, generation=0, kind=LAG))
+        lag.record(match_episodes([True] * 5, [False] * 5, generation=0, kind=LAG))
         # Matches against the best policy are not lag matches.
         lag.record(match_episodes([False] * 4, [True] * 4, generation=0, kind=MATCH))
         self.assertEqual(lag.mean(), 1.0)
         lag.set_opponent(50, clear=False)
-        # Episodes that started against the previous snapshot are dropped.
-        lag.record(match_episodes([False] * 3, [True] * 3, generation=0, kind=LAG))
-        lag.record(match_episodes([False] * 4, [True] * 4, generation=50, kind=LAG))
-        self.assertEqual(lag.mean(), 0.5)
-        self.assertEqual(lag.take_period_metrics()["matches"], 8)
+        # Matches that started against the previous snapshot still count
+        # (dropping them would drop the long ones).
+        lag.record(match_episodes([False] * 2, [True] * 2, generation=0, kind=LAG))
+        lag.record(match_episodes([False] * 3, [False] * 3, generation=50, kind=LAG))
+        self.assertAlmostEqual(lag.mean() or 0.0, (5 + 1.5) / 10)
+        self.assertEqual(lag.take_period_metrics()["matches"], 10)
 
 
 if __name__ == "__main__":

@@ -184,7 +184,7 @@ def run(args: argparse.Namespace) -> int:
         seed=args.seed,
     )
     gate = BestPolicyGate(window=args.gate_window, threshold=args.gate_threshold)
-    lag = MatchRecord(kind=LAG, window=args.lag_window)
+    lag = MatchRecord(kind=LAG, window=args.lag_window, current_opponent_only=False)
     resumed: Mapping[str, Any] | None = None
     if args.resume is not None:
         resumed = torch.load(args.resume, map_location="cpu", weights_only=True)

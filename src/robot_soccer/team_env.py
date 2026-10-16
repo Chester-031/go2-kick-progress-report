@@ -10,7 +10,9 @@ tick).  After the tick the task checks, per environment:
   the episode ends with no score (a goal on that tick does not count);
 - the 20 s horizon: the episode ends with no score.
 
-Falls end nothing; episodes count them.
+Falls end nothing; episodes count them.  Touching the ball is judged from
+geometry (``TeamSoccerEnv._near_ball``): the scene has no ball contact
+sensor (see ``team_env_cfg``).
 
 Rewards, per robot: +1 when its team scores and -1 when it concedes, plus
 the potential-based shaping of ``shaping`` (ball to the goal its team
@@ -43,7 +45,6 @@ from .shaping import PotentialShaping, ShapingState
 from .task_limits import (
     BALL_SIDE_BOUNDARY_M,
     BASE_FALL_FORCE_THRESHOLD_N,
-    CONTACT_FORCE_THRESHOLD_N,
     GOAL_CENTER_X_M,
     ROBOT_ARENA_HALF_LENGTH_M,
     ROBOT_ARENA_HALF_WIDTH_M,
@@ -63,6 +64,9 @@ TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
 # in single-robot training): body-frame x, y, vx, vy and presence.
 OPPONENT_COLUMNS = range(60, 65)
 OUTCOMES = ("red_goal", "blue_goal", "boundary", "timeout")
+# A robot touches the ball when the ball's centre is this close to one of
+# its body origins (``TeamSoccerEnv._near_ball``).
+TOUCH_DISTANCE_M = 0.21
 # Stock Go2 regularizer weights (per second; times the 0.02 s step).
 TORQUE_WEIGHT = -2.0e-4
 JOINT_ACCELERATION_WEIGHT = -2.5e-7
@@ -87,14 +91,10 @@ class TeamSoccerEnv:
         self.num_envs = int(scene.num_envs)
         self.robots = [scene.scene[name] for name in ROBOT_ASSETS]
         self.ball = scene.scene["ball"]
-        self.contacts = [scene.scene[name] for name in CONTACT_SENSORS]
-        for sensor in self.contacts:
-            if sorted(sensor.body_names) != sorted(ROBOT_BODY_NAMES):
-                raise RuntimeError(f"robot contact sensor bodies changed: {sensor.body_names}")
-            if int(sensor.contact_physx_view.filter_count) != 1:
-                raise RuntimeError("each robot contact sensor must be filtered by the ball alone")
-        # Where the base is in each sensor's body order.
-        self.base_body = [list(sensor.body_names).index("base") for sensor in self.contacts]
+        self.base_contacts = [scene.scene[name] for name in CONTACT_SENSORS]
+        for robot in self.robots:
+            if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
+                raise RuntimeError(f"robot bodies changed: {robot.body_names}")
         self.step_dt = float(scene.step_dt)
         self.max_episode_length = round(episode_seconds / self.step_dt)
         self.reset_sampler = reset_sampler
@@ -188,7 +188,7 @@ class TeamSoccerEnv:
         self.regularizer_return[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
-        for sensor in self.contacts:
+        for sensor in self.base_contacts:
             sensor.reset(ids)
 
     # ------------------------------------------------------------ observation
@@ -259,12 +259,11 @@ class TeamSoccerEnv:
 
         after_robot = self._robot_state()
         ball_xy = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
-        contact = self._ball_contact_force() >= CONTACT_FORCE_THRESHOLD_N
-        self.touched |= contact
+        self.touched |= self._near_ball()
         base_force = torch.stack(
             [
-                torch.linalg.vector_norm(sensor.data.net_forces_w_history[:, :, base], dim=-1).amax(dim=1)
-                for sensor, base in zip(self.contacts, self.base_body)
+                torch.linalg.vector_norm(sensor.data.net_forces_w_history[:, :, 0], dim=-1).amax(dim=1)
+                for sensor in self.base_contacts
             ],
             dim=1,
         )
@@ -322,13 +321,20 @@ class TeamSoccerEnv:
         self.observation = self._observe()
         return self.observation, reward, done, {"episodes": episodes}
 
-    def _ball_contact_force(self) -> torch.Tensor:
-        """``[N,4]`` each robot's largest contact force with the ball,
-        over its bodies (at the last physics substep: Isaac Lab 2.0 keeps
-        no history of filtered forces)."""
+    def _near_ball(self) -> torch.Tensor:
+        """``[N,4]`` whether each robot touches the ball, from geometry: the
+        ball's centre within ``TOUCH_DISTANCE_M`` of one of the robot's body
+        origins.  Every Go2 link is within about 0.11 m of a link origin
+        (mid-calf or mid-thigh to the knee, the base's sides to its centre or
+        a hip), so a touching ball (radius 0.11 m) is about 0.16-0.17 m from
+        one; balls a few centimetres short of a surface also count."""
 
+        ball = self.ball.data.root_pos_w[:, None, :]
         return torch.stack(
-            [torch.linalg.vector_norm(sensor.data.force_matrix_w, dim=-1).amax(dim=(1, 2)) for sensor in self.contacts],
+            [
+                torch.linalg.vector_norm(robot.data.body_pos_w - ball, dim=-1).amin(dim=1) <= TOUCH_DISTANCE_M
+                for robot in self.robots
+            ],
             dim=1,
         )
 

@@ -9,15 +9,15 @@ and startup randomization (friction, base mass) each.  Each robot has
   so the scene takes ``[N, 48]`` actions, 12 per robot in robot order;
 - its own copy of the stock 48-D proprioceptive observation group
   (``policy``, ``robot_1``, ...), noise included, with its own last action;
-- a contact sensor on all its bodies, filtered by the ball: its net forces
-  tell when the base is on the ground (falls), its filtered forces when the
-  robot touches the ball.
+- a contact sensor on its base (falls).
 
-One filter per robot body replaces the single-robot scene's ball sensor
-filtered by every robot body (76 filters per environment with four
-robots), under which Isaac Sim 4.5 often hung or crashed at startup.  The
-scene keeps no reward terms: the 2v2 environment (``team_env``) computes
-the stock motion regularizers per robot itself.
+There is no ball contact sensor: the single-robot scene's sensor on the
+ball, filtered by every robot body (76 filters per environment with four
+robots), hung or crashed Isaac Sim 4.5 at startup in 4 of 9 launches (0 of
+4 without it), and PhysX refuses a robot-side sensor over several bodies
+with one ball filter.  ``team_env`` tells touches from geometry instead.
+The scene keeps no reward terms: the 2v2 environment computes the stock
+motion regularizers per robot itself.
 
 Importing this module needs Isaac Lab (launch the app first).
 """
@@ -64,12 +64,7 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
             setattr(
                 self.scene,
                 sensor,
-                ContactSensorCfg(
-                    prim_path=f"{{ENV_REGEX_NS}}/{prim}/.*",
-                    history_length=3,
-                    update_period=self.sim.dt,
-                    filter_prim_paths_expr=["{ENV_REGEX_NS}/SoccerBall"],
-                ),
+                ContactSensorCfg(prim_path=f"{{ENV_REGEX_NS}}/{prim}/base", history_length=3, update_period=self.sim.dt),
             )
             if index:
                 setattr(self.actions, action, self.actions.joint_pos.replace(asset_name=asset))

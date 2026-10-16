@@ -359,8 +359,8 @@ def run(args: argparse.Namespace) -> int:
             if iteration % args.checkpoint_interval == 0 or iteration == args.iterations:
                 checkpoint(iteration)
             summary = record["summary"]
-            frontiers = " ".join(
-                f"{name}={values['frontier']:.2f}" for name, values in record["adr"]["knobs"].items()
+            ranges = " ".join(
+                f"{name}=[{values['low']:.2f},{values['high']:.2f}]" for name, values in record["adr"]["knobs"].items()
             )
             window = record["gate"]["window_score"]
             print(
@@ -368,7 +368,7 @@ def run(args: argparse.Namespace) -> int:
                 f"selfplay_goal={summary.get('selfplay', {}).get('advantaged_goal', float('nan')):.3f} "
                 f"probe_success={summary.get('probe', {}).get('success', float('nan')):.3f} "
                 f"generation={gate.generation} window={record['gate']['window_matches']}:"
-                f"{float('nan') if window is None else window:.3f} {frontiers} "
+                f"{float('nan') if window is None else window:.3f} {ranges} "
                 f"sps={record['timing']['robot_steps_per_second']:.0f}" + (" PROMOTED" if promoted else ""),
                 flush=True,
             )

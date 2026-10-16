@@ -1,4 +1,4 @@
-"""2v2 starts, one-sided ADR against the best policy, and the best-policy gate."""
+"""2v2 starts, ADR against the best policy, and the best-policy gate."""
 
 from __future__ import annotations
 
@@ -7,28 +7,32 @@ import unittest
 
 import torch
 
+from robot_soccer.adr import LOWER, UPPER
 from robot_soccer.league import BestPolicyGate, match_scores
-from robot_soccer.task_limits import GOAL_CENTER_X_M
+from robot_soccer.metrics import initial_geometry
 from robot_soccer.team_adr import (
     BLUE,
-    KINDS,
-    KNOB_INDEX,
-    KNOBS,
     MATCH,
+    OTHERS,
+    PARAMETER_INDEX,
+    PARAMETERS,
     PROBE,
     RED,
-    ROBOT_SEPARATION_M,
+    ROBOT_TEAM,
     SELFPLAY,
     TeamADR,
     start_is_legal,
 )
 
+MEASURED = ("ball_goal_m", "robot_ball_m", "facing_deg", "bearing_deg", "ball_angle_deg")
 
-def probe_episodes(knob: str, successes: list[bool], generation: int = 0) -> dict[str, torch.Tensor]:
+
+def probe_episodes(knob: str, edge: int, successes: list[bool], generation: int = 0) -> dict[str, torch.Tensor]:
     count = len(successes)
     return {
         "kind": torch.full((count,), PROBE),
-        "probe_knob": torch.full((count,), KNOB_INDEX[knob]),
+        "probe_knob": torch.full((count,), PARAMETER_INDEX[knob]),
+        "probe_edge": torch.full((count,), edge),
         "red_goal": torch.tensor(successes),
         "blue_goal": torch.zeros(count, dtype=torch.bool),
         "opponent_generation": torch.full((count,), generation),
@@ -39,120 +43,135 @@ def match_episodes(red: list[bool], blue: list[bool], generation: int = 0) -> di
     count = len(red)
     return {
         "kind": torch.full((count,), MATCH),
-        "probe_knob": torch.full((count,), -1),
         "red_goal": torch.tensor(red),
         "blue_goal": torch.tensor(blue),
         "opponent_generation": torch.full((count,), generation),
     }
 
 
-class TeamStartTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.adr = TeamADR(num_envs=400, num_versus_best_envs=200, seed=3)
+def widened(adr: TeamADR) -> TeamADR:
+    """Ranges part-way open, where every knob matters and most starts fit."""
 
+    for name, low, high in (
+        ("ball_goal_distance_m", 0.5, 4.0),
+        ("robot_ball_distance_m", 0.45, 2.5),
+        ("facing_error_deg", 0.0, 90.0),
+        ("robot_bearing_deg", 0.0, 120.0),
+        ("ball_angle_deg", 0.0, 40.0),
+        ("others_ball_distance_m", 1.5, 6.0),
+    ):
+        adr.set_range(name, low, high)
+    return adr
+
+
+class TeamStartTest(unittest.TestCase):
     def test_slots_choose_the_episode_kind(self) -> None:
-        start = self.adr(torch.arange(400))
+        start = TeamADR(num_envs=400, num_versus_best_envs=200, seed=3)(torch.arange(400))
         kind = start.tags["kind"]
         self.assertTrue(bool((kind[:200] == SELFPLAY).all()))
-        self.assertTrue(bool(((kind[200:] == PROBE) | (kind[200:] == MATCH)).all()))
-        self.assertGreater(int((kind[200:] == PROBE).sum()), 50)
-        self.assertGreater(int((kind[200:] == MATCH).sum()), 50)
-        self.assertEqual(len(KINDS), 3)
+        self.assertGreater(int((kind[200:] == PROBE).sum()), 70)
+        self.assertGreater(int((kind[200:] == MATCH).sum()), 70)
+        self.assertTrue(bool((start.tags["advantaged_team"][kind == PROBE] == RED).all()))
+
+    def test_the_start_point_is_the_single_robot_start_with_everyone_else_far(self) -> None:
+        start = TeamADR(num_envs=200, num_versus_best_envs=0, seed=4)(torch.arange(200))
+        self.assertTrue(bool((start.tags["advantaged_team"] >= 0).all()), "every start-point start fits")
+        values = start.tags["knob_values"].double()
+        expected = torch.tensor([p.start for p in PARAMETERS[:OTHERS]], dtype=torch.float64)
+        torch.testing.assert_close(values[:, :OTHERS], expected.expand(200, -1), atol=1e-5, rtol=0)
+        lead = start.tags["lead_robot"]
+        distance = torch.linalg.vector_norm(start.robot_xy - start.ball_xy[:, None], dim=-1)
+        others = torch.ones(200, 4, dtype=torch.bool)
+        others[torch.arange(200), lead] = False
+        torch.testing.assert_close(distance[others], torch.full((600,), 6.0), atol=1e-4, rtol=0)
 
     def test_every_start_fits(self) -> None:
-        for _ in range(5):
-            start = self.adr(torch.arange(400))
+        adr = widened(TeamADR(num_envs=400, num_versus_best_envs=200, seed=5))
+        for _ in range(3):
+            start = adr(torch.arange(400))
             self.assertEqual(tuple(start.robot_xy.shape), (400, 4, 2))
             self.assertTrue(bool(start_is_legal(start.robot_xy.double(), start.ball_xy.double()).all()))
-            pair = torch.cdist(start.robot_xy, start.robot_xy) + torch.eye(4) * 100
-            self.assertGreaterEqual(float(pair.min()), ROBOT_SEPARATION_M - 1e-4)
 
-    def test_starts_realize_the_knobs(self) -> None:
-        start = self.adr(torch.arange(400))
-        rows = start.tags["kind"] != MATCH
+    def test_the_lead_attacker_realizes_the_single_robot_knobs(self) -> None:
+        adr = widened(TeamADR(num_envs=400, num_versus_best_envs=200, seed=6))
+        start = adr(torch.arange(400))
+        rows = torch.nonzero(start.tags["kind"] != MATCH).flatten()
+        rows = rows[start.tags["advantaged_team"][rows] >= 0]
+        self.assertGreater(int(rows.numel()), 250)
+        lead = start.tags["lead_robot"][rows]
+        attacking_red = torch.tensor(ROBOT_TEAM)[lead] == RED
+        self.assertTrue(bool((attacking_red == (start.tags["advantaged_team"][rows] == RED)).all()))
+        red_side = start.red_goal_side[rows]
+        measured = initial_geometry(
+            {
+                "reset_robot_xy_m": start.robot_xy[rows, lead],
+                "reset_ball_xy_m": start.ball_xy[rows],
+                "reset_robot_yaw_rad": start.robot_yaw[rows, lead],
+                "goal_side": torch.where(attacking_red, red_side, -red_side),
+            }
+        )
         values = start.tags["knob_values"][rows].double()
-        advantaged = start.tags["advantaged_team"][rows]
-        red_side = start.red_goal_side[rows].double()
-        attack_side = torch.where(advantaged == RED, red_side, -red_side)
-        ball = start.ball_xy[rows].double()
-        goal = torch.stack((attack_side * GOAL_CENTER_X_M, torch.zeros_like(attack_side)), dim=1)
-        torch.testing.assert_close(
-            torch.linalg.vector_norm(ball - goal, dim=1), values[:, KNOB_INDEX["ball_goal_distance_m"]], atol=1e-4, rtol=0
-        )
-        distance = torch.linalg.vector_norm(start.robot_xy[rows].double() - ball[:, None], dim=-1)
-        red_attacks = (advantaged == RED)[:, None]
-        attacker_distance = torch.where(red_attacks, distance[:, :2], distance[:, 2:])
-        defender_distance = torch.where(red_attacks, distance[:, 2:], distance[:, :2])
-        # The tags record the nearest attacker and the nearest defender.
-        torch.testing.assert_close(
-            attacker_distance.amin(dim=1), values[:, KNOB_INDEX["attacker_ball_distance_m"]], atol=1e-4, rtol=0
-        )
-        torch.testing.assert_close(
-            defender_distance.amin(dim=1), values[:, KNOB_INDEX["defender_ball_distance_m"]], atol=1e-4, rtol=0
-        )
-        ranges = self.adr.ranges()
-        for team_distance, name in ((attacker_distance, "attacker_ball_distance_m"), (defender_distance, "defender_ball_distance_m")):
-            low, high = ranges[KNOB_INDEX[name]].tolist()
-            self.assertTrue(bool(((team_distance >= low - 1e-4) & (team_distance <= high + 1e-4)).all()))
+        for index, name in enumerate(MEASURED):
+            torch.testing.assert_close(measured[name].double(), values[:, index], atol=1e-3, rtol=0, msg=name)
+        # The other robots: nearest one at the recorded value, all inside the range.
+        distance = torch.linalg.vector_norm(start.robot_xy[rows] - start.ball_xy[rows, None], dim=-1).double()
+        others = torch.ones_like(distance, dtype=torch.bool)
+        others[torch.arange(rows.numel()), lead] = False
+        nearest = torch.where(others, distance, torch.full_like(distance, math.inf)).amin(dim=1)
+        torch.testing.assert_close(nearest, values[:, OTHERS], atol=1e-4, rtol=0)
+        low, high = adr.ranges()[OTHERS].tolist()
+        self.assertTrue(bool(((distance[others] >= low - 1e-4) & (distance[others] <= high + 1e-4)).all()))
 
-    def test_probes_pin_the_frontier_with_red_attacking(self) -> None:
-        start = self.adr(torch.arange(400))
+    def test_probes_pin_one_edge(self) -> None:
+        adr = widened(TeamADR(num_envs=400, num_versus_best_envs=400, seed=7))
+        start = adr(torch.arange(400))
         probe = start.tags["kind"] == PROBE
-        self.assertTrue(bool((start.tags["advantaged_team"][probe] == RED).all()))
-        knob = start.tags["probe_knob"][probe]
-        pinned = start.tags["knob_values"][probe].gather(1, knob[:, None])[:, 0]
-        torch.testing.assert_close(pinned.double(), self.adr.frontiers[knob].float().double(), atol=1e-6, rtol=0)
+        knob, edge = start.tags["probe_knob"][probe], start.tags["probe_edge"][probe]
+        pinned = start.tags["knob_values"][probe].gather(1, knob[:, None])[:, 0].double()
+        expected = adr.ranges()[knob, edge]
+        # The others knob records the nearest robot, which the pin sets for all three.
+        torch.testing.assert_close(pinned, expected, atol=1e-4, rtol=0)
         self.assertTrue(bool((start.tags["probe_knob"][~probe] == -1).all()))
 
-    def test_selfplay_advantages_either_team(self) -> None:
-        start = self.adr(torch.arange(200))
-        advantaged = start.tags["advantaged_team"]
-        self.assertGreater(int((advantaged == RED).sum()), 50)
-        self.assertGreater(int((advantaged == BLUE).sum()), 50)
-
-    def test_values_stay_inside_the_ranges(self) -> None:
-        self.adr.frontiers = torch.tensor([3.0, 2.5, 2.0], dtype=torch.float64)
-        start = self.adr(torch.arange(400))
-        values = start.tags["knob_values"][start.tags["kind"] != MATCH].double()
-        ranges = self.adr.ranges()
-        self.assertTrue(bool((values >= ranges[:, 0] - 1e-5).all() and (values <= ranges[:, 1] + 1e-5).all()))
+    def test_selfplay_attacks_with_either_team(self) -> None:
+        advantaged = TeamADR(num_envs=200, num_versus_best_envs=0, seed=8)(torch.arange(200)).tags["advantaged_team"]
+        self.assertGreater(int((advantaged == RED).sum()), 60)
+        self.assertGreater(int((advantaged == BLUE).sum()), 60)
 
 
 class TeamADRTest(unittest.TestCase):
-    def test_success_moves_the_frontier_toward_the_hard_end(self) -> None:
+    def test_success_widens_and_failure_narrows_an_edge(self) -> None:
         adr = TeamADR(num_envs=4, num_versus_best_envs=2, buffer_size=4)
-        self.assertEqual(adr.record(probe_episodes("defender_ball_distance_m", [True, True, False, True])), 1)
-        knob = KNOBS[KNOB_INDEX["defender_ball_distance_m"]]
-        self.assertAlmostEqual(float(adr.frontiers[KNOB_INDEX["defender_ball_distance_m"]]), knob.start - knob.step)
-        adr.record(probe_episodes("ball_goal_distance_m", [True] * 4))
-        self.assertAlmostEqual(float(adr.frontiers[KNOB_INDEX["ball_goal_distance_m"]]), 1.25)
+        others = PARAMETERS[OTHERS]
+        self.assertEqual(adr.record(probe_episodes("others_ball_distance_m", LOWER, [True, True, False, True])), 1)
+        self.assertAlmostEqual(adr.ranges()[OTHERS, LOWER].item(), others.start - others.min_step)
+        adr.record(probe_episodes("others_ball_distance_m", LOWER, [False] * 4))
+        self.assertAlmostEqual(adr.ranges()[OTHERS, LOWER].item(), others.start)
+        ball = PARAMETER_INDEX["ball_goal_distance_m"]
+        adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 4))
+        self.assertGreater(adr.ranges()[ball, UPPER].item(), PARAMETERS[ball].start)
 
-    def test_failure_moves_back_and_the_hold_band_holds(self) -> None:
+    def test_the_hold_band_holds(self) -> None:
         adr = TeamADR(num_envs=4, num_versus_best_envs=2, buffer_size=10)
-        adr.record(probe_episodes("attacker_ball_distance_m", [True] * 3 + [False] * 7))
-        self.assertAlmostEqual(float(adr.frontiers[KNOB_INDEX["attacker_ball_distance_m"]]), 1.0)
-        adr.record(probe_episodes("attacker_ball_distance_m", [False] * 10))
-        self.assertAlmostEqual(float(adr.frontiers[KNOB_INDEX["attacker_ball_distance_m"]]), 0.75)
-        for _ in range(5):
-            adr.record(probe_episodes("attacker_ball_distance_m", [False] * 10))
-        self.assertAlmostEqual(float(adr.frontiers[KNOB_INDEX["attacker_ball_distance_m"]]), 0.45)
+        before = adr.ranges()
+        adr.record(probe_episodes("facing_error_deg", UPPER, [True] * 3 + [False] * 7))
+        self.assertTrue(torch.equal(adr.ranges(), before))
 
     def test_probes_against_an_older_best_are_ignored(self) -> None:
         adr = TeamADR(num_envs=4, num_versus_best_envs=2, buffer_size=4)
-        adr.record(probe_episodes("ball_goal_distance_m", [True] * 3))
+        adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 3))
         adr.new_opponent(1)
-        self.assertEqual(adr.record(probe_episodes("ball_goal_distance_m", [True] * 4, generation=0)), 0)
-        self.assertEqual(adr.record(probe_episodes("ball_goal_distance_m", [True] * 3, generation=1)), 0)
-        self.assertEqual(adr.record(probe_episodes("ball_goal_distance_m", [True], generation=1)), 1)
+        self.assertEqual(adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 4, generation=0)), 0)
+        self.assertEqual(adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 3, generation=1)), 0)
+        self.assertEqual(adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True], generation=1)), 1)
 
     def test_state_round_trip(self) -> None:
         adr = TeamADR(num_envs=8, num_versus_best_envs=4, buffer_size=4, seed=5)
-        adr.record(probe_episodes("ball_goal_distance_m", [True] * 6))
+        adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 6))
         other = TeamADR(num_envs=8, num_versus_best_envs=4, buffer_size=4, seed=9)
         other.load_state_dict(adr.state_dict())
-        self.assertTrue(torch.equal(adr.frontiers, other.frontiers))
-        first, second = adr(torch.arange(8)), other(torch.arange(8))
-        self.assertTrue(torch.equal(first.robot_xy, second.robot_xy))
+        self.assertTrue(torch.equal(adr.ranges(), other.ranges()))
+        self.assertTrue(torch.equal(adr(torch.arange(8)).robot_xy, other(torch.arange(8)).robot_xy))
 
 
 class BestPolicyGateTest(unittest.TestCase):
@@ -160,8 +179,7 @@ class BestPolicyGateTest(unittest.TestCase):
         episodes = match_episodes([True, False, False], [False, True, False])
         self.assertEqual(match_scores(episodes, 0), [1.0, 0.0, 0.5])
         self.assertEqual(match_scores(episodes, 1), [])
-        mixed = probe_episodes("ball_goal_distance_m", [True])
-        self.assertEqual(match_scores(mixed, 0), [])
+        self.assertEqual(match_scores(probe_episodes("ball_goal_distance_m", UPPER, [True]), 0), [])
 
     def test_promotes_only_on_a_full_winning_window(self) -> None:
         gate = BestPolicyGate(window=20, threshold=0.55)

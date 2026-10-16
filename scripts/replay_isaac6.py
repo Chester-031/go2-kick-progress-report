@@ -8,7 +8,9 @@ used there.  Physics and policies still run fine headless, so
 ball pose, and this script replays those poses kinematically (no physics:
 each link is placed where the simulation had it) in Isaac Sim 6, which
 renders on that driver.  It rebuilds the soccer field of
-``soccer_scene_cfg.py``, follows the robot and ball with a side camera and
+``soccer_scene_cfg.py``, follows the robot and ball with a side camera (or,
+for several robots, as recorded by ``scripts/record_team.py``, shows the
+whole field from the side with a red or blue marker over each robot) and
 writes one JPEG per frame (25 fps, every second 50 Hz tick) into
 ``OUT_DIR/<episode key>/``; ``scripts/encode_replay.py`` turns the frames
 into captioned MP4s.
@@ -40,6 +42,7 @@ GRASS_COLOR = (0.08, 0.28, 0.10)
 LINE_COLOR = (0.92, 0.92, 0.92)
 # The recording is 50 Hz; the video plays every second tick, in real time.
 FRAME_STRIDE = 2
+TEAM_COLORS = ((0.85, 0.08, 0.08), (0.10, 0.30, 0.95))
 
 
 def main() -> None:
@@ -80,6 +83,8 @@ def main() -> None:
     data = np.load(args.trajectories)
     index = json.loads(bytes(data["index_json"]).decode())
     body_names: list[str] = index["body_names"]
+    # Single-robot files store [T, bodies, 3]; team files [T, robots, bodies, 3].
+    teams: list[int] = index.get("teams", [0])
     episodes = [episode for episode in index["episodes"] if not args.key or episode["key"] in args.key]
 
     stage = omni.usd.get_context().get_stage()
@@ -149,41 +154,53 @@ def main() -> None:
         patch.AddTranslateOp().Set(Gf.Vec3d(*(0.08 * np.array(direction))))
         UsdShade.MaterialBindingAPI.Apply(patch.GetPrim()).Bind(black)
 
-    # The robot: the Go2 asset, each link driven by its recorded pose.
-    robot = stage.DefinePrim("/World/Robot", "Xform")
-    robot.GetReferences().AddReference(args.robot_usd)
-    app.update()
-    by_name: dict[str, Usd.Prim] = {}
-    for prim in Usd.PrimRange(robot):
-        if prim.GetName() in body_names and prim.GetName() not in by_name:
-            by_name[prim.GetName()] = prim
-    missing = [name for name in body_names if name not in by_name]
-    if missing:
-        raise SystemExit(f"links not found in {args.robot_usd}: {missing}")
-    # A link's local transform is its recorded world pose relative to its
+    # The robots: the Go2 asset, each link driven by its recorded pose.  A
+    # link's local transform is its recorded world pose relative to its
     # parent: the parent link's recorded pose, or the fixed pose of a
     # non-link parent (read once, before any link moves).
-    parent_link: dict[str, str | None] = {}
-    fixed_parent: dict[str, Gf.Matrix4d] = {}
-    link_ops = {}
-    for name in body_names:
-        parent = by_name[name].GetParent()
-        if parent.GetName() in by_name:
-            parent_link[name] = parent.GetName()
-            continue
-        parent_link[name] = None
-        fixed_parent[name] = UsdGeom.Xformable(parent).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
-        ancestor = parent
-        while ancestor.IsValid():
-            if ancestor.GetName() in by_name:
-                raise SystemExit(f"{by_name[name].GetPath()} is nested in link {ancestor.GetPath()} through a "
-                                 "non-link prim; replay cannot place it")
-            ancestor = ancestor.GetParent()
-    print("[replay] links:", {name: str(by_name[name].GetPath()) for name in body_names}, flush=True)
-    for name in body_names:
-        xformable = UsdGeom.Xformable(by_name[name])
-        xformable.ClearXformOpOrder()
-        link_ops[name] = xformable.AddTransformOp(UsdGeom.XformOp.PrecisionDouble)
+    robots = []
+    for number, team in enumerate(teams):
+        robot = stage.DefinePrim(f"/World/Robot{number}", "Xform")
+        robot.GetReferences().AddReference(args.robot_usd)
+        app.update()
+        by_name: dict[str, Usd.Prim] = {}
+        for prim in Usd.PrimRange(robot):
+            if prim.GetName() in body_names and prim.GetName() not in by_name:
+                by_name[prim.GetName()] = prim
+        missing = [name for name in body_names if name not in by_name]
+        if missing:
+            raise SystemExit(f"links not found in {args.robot_usd}: {missing}")
+        parent_link: dict[str, str | None] = {}
+        fixed_parent: dict[str, Gf.Matrix4d] = {}
+        for name in body_names:
+            parent = by_name[name].GetParent()
+            if parent.GetName() in by_name:
+                parent_link[name] = parent.GetName()
+                continue
+            parent_link[name] = None
+            fixed_parent[name] = UsdGeom.Xformable(parent).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+            ancestor = parent
+            while ancestor.IsValid():
+                if ancestor.GetName() in by_name:
+                    raise SystemExit(f"{by_name[name].GetPath()} is nested in link {ancestor.GetPath()} through "
+                                     "a non-link prim; replay cannot place it")
+                ancestor = ancestor.GetParent()
+        link_ops = {}
+        for name in body_names:
+            xformable = UsdGeom.Xformable(by_name[name])
+            xformable.ClearXformOpOrder()
+            link_ops[name] = xformable.AddTransformOp(UsdGeom.XformOp.PrecisionDouble)
+        marker_op = None
+        if len(teams) > 1:
+            # A team-coloured ball floating over the robot's base.
+            marker = UsdGeom.Sphere.Define(stage, f"/World/Marker{number}")
+            marker.CreateRadiusAttr(0.07)
+            UsdShade.MaterialBindingAPI.Apply(marker.GetPrim()).Bind(
+                material(f"Team{team}", TEAM_COLORS[team], 0.4)
+            )
+            marker_op = marker.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble)
+        robots.append((parent_link, fixed_parent, link_ops, marker_op))
+    print(f"[replay] robots: {len(robots)} links: {body_names}", flush=True)
 
     def pose(position: np.ndarray, quaternion: np.ndarray) -> Gf.Matrix4d:
         """World matrix of a position and a (w, x, y, z) quaternion."""
@@ -207,29 +224,43 @@ def main() -> None:
         key = episode["key"]
         positions = data[key + "_bodies"]
         quaternions = data[key + "_body_quats"]
+        if positions.ndim == 3:
+            positions, quaternions = positions[:, None], quaternions[:, None]
         ball_positions = data[key + "_ball"]
         ball_quaternions = data[key + "_ball_quat"]
         folder = args.out_dir / key
         folder.mkdir(parents=True, exist_ok=True)
         target = None
         for frame, tick in enumerate(range(0, len(positions), FRAME_STRIDE)):
-            world = {name: pose(positions[tick, i], quaternions[tick, i]) for i, name in enumerate(body_names)}
-            for name in body_names:
-                parent = parent_link[name]
-                frame_of_parent = fixed_parent[name] if parent is None else world[parent]
-                # USD multiplies row vectors: world = local * parent world.
-                link_ops[name].Set(world[name] * frame_of_parent.GetInverse())
+            for number, (parent_link, fixed_parent, link_ops, marker_op) in enumerate(robots):
+                world = {
+                    name: pose(positions[tick, number, i], quaternions[tick, number, i])
+                    for i, name in enumerate(body_names)
+                }
+                for name in body_names:
+                    parent = parent_link[name]
+                    frame_of_parent = fixed_parent[name] if parent is None else world[parent]
+                    # USD multiplies row vectors: world = local * parent world.
+                    link_ops[name].Set(world[name] * frame_of_parent.GetInverse())
+                if marker_op is not None:
+                    marker_op.Set(Gf.Vec3d(*map(float, positions[tick, number, base] + np.array([0.0, 0.0, 0.3]))))
             ball_op.Set(pose(ball_positions[tick], ball_quaternions[tick]))
-            # Side camera aimed between robot and ball, weighted to the ball so
-            # shots stay in view, smoothed so it glides, and pulled back when
-            # robot and ball are far apart.
-            robot_xyz = positions[tick, base].astype(np.float64)
             ball_xyz = ball_positions[tick].astype(np.float64)
-            focus = 0.4 * robot_xyz + 0.6 * ball_xyz
-            focus[2] = 0.2
-            target = focus if target is None else 0.85 * target + 0.15 * focus
-            separation = float(np.linalg.norm(robot_xyz[:2] - ball_xyz[:2]))
-            eye = target + float(np.clip(separation / 2.0, 1.0, 2.2)) * np.array([-1.0, -3.0, 1.6])
+            if len(robots) > 1:
+                # The whole field from the side, drifting a little with the ball.
+                focus = np.array([0.35 * ball_xyz[0], 0.0, 0.0])
+                target = focus if target is None else 0.95 * target + 0.05 * focus
+                eye = target + np.array([0.0, -7.0, 5.2])
+            else:
+                # Side camera aimed between robot and ball, weighted to the
+                # ball so shots stay in view, smoothed so it glides, and pulled
+                # back when robot and ball are far apart.
+                robot_xyz = positions[tick, 0, base].astype(np.float64)
+                focus = 0.4 * robot_xyz + 0.6 * ball_xyz
+                focus[2] = 0.2
+                target = focus if target is None else 0.85 * target + 0.15 * focus
+                separation = float(np.linalg.norm(robot_xyz[:2] - ball_xyz[:2]))
+                eye = target + float(np.clip(separation / 2.0, 1.0, 2.2)) * np.array([-1.0, -3.0, 1.6])
             view = Gf.Matrix4d(1.0).SetLookAt(Gf.Vec3d(*map(float, eye)), Gf.Vec3d(*map(float, target)),
                                               Gf.Vec3d(0.0, 0.0, 1.0))
             camera_op.Set(view.GetInverse())

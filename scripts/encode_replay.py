@@ -76,12 +76,16 @@ def main() -> None:
 
     writer = imageio.get_writer(args.out, fps=FPS, codec="libx264", quality=8, macro_block_size=8)
     for number, episode in enumerate(chosen, start=1):
-        knobs = episode["knobs"]
-        header = [
-            f"{args.title}  episode {number}/{len(chosen)}  difficulty {episode['difficulty']:g}".strip(),
-            f"robot-ball {knobs['robot_ball_distance_m']:.1f} m  ball-goal {knobs['ball_goal_distance_m']:.1f} m  "
-            f"facing off {knobs['facing_error_deg']:.0f} deg",
-        ]
+        if "caption" in episode:
+            # Team recordings (record_team.py) bring their own caption.
+            header = [f"{args.title}  episode {number}/{len(chosen)}".strip(), *episode["caption"]]
+        else:
+            knobs = episode["knobs"]
+            header = [
+                f"{args.title}  episode {number}/{len(chosen)}  difficulty {episode['difficulty']:g}".strip(),
+                f"robot-ball {knobs['robot_ball_distance_m']:.1f} m  ball-goal {knobs['ball_goal_distance_m']:.1f} m  "
+                f"facing off {knobs['facing_error_deg']:.0f} deg",
+            ]
         frames = sorted((args.frames / episode["key"]).glob("*.jpg"))
         if not frames:
             raise SystemExit(f"no frames for {episode['key']} in {args.frames}")

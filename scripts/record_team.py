@@ -1,0 +1,149 @@
+"""Record 2v2 matches between two checkpoints, without Isaac's renderer.
+
+Red plays ``--red`` and blue ``--blue`` (default: the same weights), both
+with their mean actions, from the symmetric random match starts of
+``team_adr`` (ball and all four robots anywhere on the field).  Saves, for
+the first episode of each of the first ``--episodes`` environment slots
+(an unbiased sample), every link pose of the four robots and the ball pose
+at every 50 Hz tick (positions relative to the environment origin,
+quaternions w, x, y, z) and how the episode ended.
+``scripts/replay_isaac6.py`` replays the file on the Go2 model in Isaac
+Sim 6 and ``scripts/encode_replay.py`` captions it.
+
+    python scripts/record_team.py --headless --red RUN/best_generation_0001.pt --episodes 6 --out matches.npz
+
+Checkpoints are 2v2 policy files of ``robot_soccer.team_train`` (training
+checkpoints or ``best_generation_*.pt``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--red", type=Path, required=True)
+    parser.add_argument("--blue", type=Path, help="default: --red")
+    parser.add_argument("--red-label", default="red")
+    parser.add_argument("--blue-label", default="blue")
+    parser.add_argument("--episodes", type=int, default=6, help="episodes kept (<= num envs)")
+    parser.add_argument("--num-envs", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=3)
+    parser.add_argument("--out", type=Path, required=True)
+    from isaaclab.app import AppLauncher
+
+    AppLauncher.add_app_launcher_args(parser)
+    args = parser.parse_args()
+    app = AppLauncher(args).app
+
+    import copy
+
+    import numpy as np
+    import torch
+    from isaaclab.envs import ManagerBasedRLEnv
+    from rsl_rl.runners import OnPolicyRunner
+    from tensordict import TensorDict
+
+    from robot_soccer.config import DIRECT_JOINT_TRAINING
+    from robot_soccer.runtime import policy_module, runner_config
+    from robot_soccer.shaping import PotentialShaping, ShapingWeights
+    from robot_soccer.team_adr import TeamADR
+    from robot_soccer.team_env import OUTCOMES, TeamSoccerEnv
+    from robot_soccer.team_env_cfg import team_soccer_env_cfg
+
+    # Every slot is a versus slot and no episode probes: all match starts.
+    adr = TeamADR(num_envs=args.num_envs, num_versus_best_envs=args.num_envs, probe_share=0.0, seed=args.seed)
+    scene = ManagerBasedRLEnv(cfg=team_soccer_env_cfg(num_envs=args.num_envs, seed=args.seed, device=args.device))
+    env = TeamSoccerEnv(scene=scene, reset_sampler=adr, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))
+    rows = args.num_envs * 2
+
+    def pack(value: torch.Tensor) -> TensorDict:
+        return TensorDict({"policy": value.reshape(rows, -1)}, batch_size=[rows], device=env.device)
+
+    class TeamView:
+        num_actions = 12
+        num_envs = rows
+        device = env.device
+
+        def get_observations(self) -> TensorDict:
+            return pack(env.observation[:, :2])
+
+    runner = OnPolicyRunner(
+        TeamView(),
+        runner_config(settings=DIRECT_JOINT_TRAINING, device=args.device, iterations=1, num_steps=24),
+        log_dir=None,
+        device=args.device,
+    )
+    red = policy_module(runner)
+    blue = copy.deepcopy(red)
+    for policy, path in ((red, args.red), (blue, args.blue or args.red)):
+        policy.load_state_dict(torch.load(path, map_location=env.device, weights_only=True)["model_state_dict"])
+        policy.eval()
+    origins = env.origins
+
+    saved: dict[str, np.ndarray] = {}
+    index = []
+    trace: list[dict[str, list[np.ndarray]]] = [
+        {"bodies": [], "body_quats": [], "ball": [], "ball_quat": []} for _ in range(args.num_envs)
+    ]
+    first_done = [False] * args.num_envs
+    with torch.inference_mode():
+        while len(index) < args.episodes:
+            # The state before the step: a finished slot is reset inside step.
+            bodies = torch.stack([robot.data.body_pos_w for robot in env.robots], dim=1) - origins[:, None, None, :]
+            body_quats = torch.stack([robot.data.body_quat_w for robot in env.robots], dim=1)
+            snapshot = {
+                "bodies": bodies.cpu().numpy(),
+                "body_quats": body_quats.cpu().numpy(),
+                "ball": (env.ball.data.root_pos_w - origins).cpu().numpy(),
+                "ball_quat": env.ball.data.root_quat_w.cpu().numpy(),
+            }
+            red_sides = env.red_goal_side.cpu().numpy()
+            for slot in range(args.num_envs):
+                for name, value in snapshot.items():
+                    trace[slot][name].append(value[slot])
+            action = torch.cat(
+                (
+                    red.act_inference(pack(env.observation[:, :2])).reshape(args.num_envs, 2, 12),
+                    blue.act_inference(pack(env.observation[:, 2:])).reshape(args.num_envs, 2, 12),
+                ),
+                dim=1,
+            )
+            _, _, done, extras = env.step(action)
+            for row, slot in enumerate(torch.nonzero(done).flatten().tolist()):
+                if slot < args.episodes and not first_done[slot]:
+                    first_done[slot] = True
+                    key = f"match_e{slot}"
+                    for name, values in trace[slot].items():
+                        saved[f"{key}_{name}"] = np.stack(values).astype(np.float32)
+                    outcome = OUTCOMES[int(extras["episodes"]["outcome"][row])]
+                    seconds = int(extras["episodes"]["episode_steps"][row]) * env.step_dt
+                    index.append({
+                        "key": key,
+                        "difficulty": 1.0,
+                        "outcome": {"red_goal": f"{args.red_label} scores", "blue_goal": f"{args.blue_label} scores",
+                                    "boundary": "draw (ball out)", "timeout": "draw (time up)"}[outcome],
+                        "seconds": seconds,
+                        "red_goal_side": int(red_sides[slot]),
+                        "caption": [
+                            f"2v2 match: red = {args.red_label}, blue = {args.blue_label}",
+                            f"red attacks the {'right' if red_sides[slot] > 0 else 'left'} goal",
+                        ],
+                    })
+                for values in trace[slot].values():
+                    values.clear()
+    saved["index_json"] = np.frombuffer(
+        json.dumps({"body_names": list(env.robots[0].body_names), "teams": [0, 0, 1, 1], "episodes": index}).encode(),
+        dtype=np.uint8,
+    )
+    np.savez_compressed(args.out, **saved)
+    print(f"[record_team] wrote {args.out} episodes={len(index)}", flush=True)
+    env.close()
+    app.close()
+
+
+if __name__ == "__main__":
+    main()

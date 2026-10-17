@@ -5,10 +5,10 @@
 RUN_DIR holds the run's segment directories (``seg-*``, each with a
 ``metrics.jsonl``) or is itself one segment.  Later segments win where
 iterations overlap.  One figure, six panels: ADR ranges, progress (the
-learner's rolling match score against its lagged self and against the best
-policy, and the best-policy generation), match results against the lagged
-self, self-play and probe goal rates, episode length and falls, and
-throughput.
+learner's match score against its evaluation reference, overall and per
+evaluation difficulty, and against the best policy, and the best-policy
+generation), match results against the reference, self-play and probe goal
+rates, episode length and falls, and throughput.
 """
 
 from __future__ import annotations
@@ -68,21 +68,29 @@ def main() -> None:
     axis.set_title("ADR ranges (0 = knob minimum, 1 = maximum; dashed: low edge)")
     axis.legend(fontsize=7)
 
-    # Runs before the lag slots existed judge the learner against the best policy only.
-    judge = "lag" if "lag" in records[-1] else "gate"
+    # Older runs: "lag" (learner vs itself) or only the best-policy gate.
+    judge = next((key for key in ("eval", "lag") if key in records[-1]), "gate")
     axis = axes[0, 1]
-    if judge == "lag":
-        axis.plot(iteration, [record["lag"]["window_score"] for record in records], color="tab:green",
-                  label="vs itself lagged (rolling)")
-    axis.plot(iteration, [record["gate"]["window_score"] for record in records], color="tab:red", alpha=0.6,
-              label="vs best policy (rolling)")
+    if judge != "gate":
+        axis.plot(iteration, [record[judge]["window_score"] for record in records], color="black",
+                  label="vs reference, rolling")
+        for difficulty, color in (("0.25", "tab:green"), ("0.5", "tab:olive"), ("1", "tab:brown")):
+            values = [
+                record["summary"].get("eval", {}).get("by_difficulty", {}).get(difficulty, {}).get("score")
+                for record in records
+            ]
+            if any(value is not None for value in values):
+                axis.plot(iteration, smooth(values, args.smooth), color=color, alpha=0.8,
+                          label=f"vs reference, difficulty {difficulty}")
+    axis.plot(iteration, [record["gate"]["window_score"] for record in records], color="tab:red", alpha=0.5,
+              label="vs best policy, rolling")
     axis.axhline(0.5, color="gray", linestyle=":")
     axis.set_ylabel("learner's match score")
-    axis.legend(fontsize=8, loc="lower left")
+    axis.legend(fontsize=7, loc="lower left")
     twin = axis.twinx()
     twin.plot(iteration, [record["gate"].get("generation", record["gate"].get("opponent")) for record in records],
-              color="black")
-    twin.set_ylabel("best-policy generation")
+              color="tab:purple", alpha=0.6)
+    twin.set_ylabel("best-policy generation", color="tab:purple")
     axis.set_title("Progress: match score (0.5 = even) and best-policy generation")
 
     axis = axes[1, 0]
@@ -92,7 +100,7 @@ def main() -> None:
             for record in records
         ]
         axis.plot(iteration, smooth(share, args.smooth), label=outcome)
-    axis.set_title("Learner's matches against " + ("its lagged self" if judge == "lag" else "the best policy"))
+    axis.set_title("Learner's matches against " + ("the best policy" if judge == "gate" else "the reference"))
     axis.legend(fontsize=8)
 
     axis = axes[1, 1]

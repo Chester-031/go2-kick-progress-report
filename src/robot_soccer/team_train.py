@@ -1,11 +1,12 @@
 """Train 2v2 soccer from scratch by self-play, with ADR probes and matches
-against the best policy so far and matches against the learner's own past.
+against the best policy so far, judged by matches against a reference.
 
-Four position-controlled Go2s per environment (``team_env``), all driven by
-one shared policy network; each robot acts on its own observation.  The
-environments come in three kinds of slot (``team_adr``):
+Four Go2s per environment (``team_env``; position or velocity joint
+targets, ``--control``), all driven by one shared policy network; each
+robot acts on its own observation.  The environments come in three kinds
+of slot (``team_adr``):
 
-- self-play (the first ``num_envs - num_versus_best_envs - num_lag_envs``):
+- self-play (the first ``num_envs - num_versus_best_envs - num_eval_envs``):
   the learning policy plays all four robots from ADR starts, and every
   robot's transitions train it;
 - versus-best (the next ``num_versus_best_envs``): the learning policy
@@ -13,31 +14,31 @@ environments come in three kinds of slot (``team_adr``):
   and matches.  When the learner wins enough matches
   (``league.BestPolicyGate``) it becomes the best policy (saved as
   ``best_generation_NNNN.pt``);
-- lag (the last ``num_lag_envs``): the learning policy plays red and its
-  own snapshot from ``--lag-iterations`` iterations earlier (the initial
-  random policy until then) plays blue, from symmetric match starts.  Red's
-  rolling score there (``lag`` in the metrics; above 0.5: the learner beats
-  its past self) is how training is judged.  Snapshots are taken every
-  ``--snapshot-interval`` iterations.
+- evaluation (the last ``num_eval_envs``): the learning policy plays red
+  and a reference plays blue, from fixed-difficulty ADR starts (difficulty
+  0.25, 0.5 and 1, either team attacking; the same tasks in every run).
+  Red's score there (``eval`` in the metrics: win 1, draw 0.5, loss 0, per
+  difficulty and as a rolling window) is how training is judged.  The
+  reference is the learner's own snapshot from ``--eval-lag-iterations``
+  iterations earlier (the initial random policy until then; snapshots every
+  ``--snapshot-interval`` iterations), or, with ``--eval-checkpoint``, a
+  frozen checkpoint playing its mean action: the hyperparameter-tuning
+  setup, where everything else trains exactly as in a real run.  A
+  single-robot checkpoint (70 inputs) sees the first 70 features of the 2v2
+  observation with its opponent slot zeroed, as in its own training.
 
-With ``--opponent-checkpoint`` the versus slots play that frozen checkpoint
-instead of the best policy (its mean action; no promotions), and the match
-record there is the learner's score against it: the hyperparameter-tuning
-setup.  A single-robot checkpoint (70 inputs) sees the first 70 features of
-the 2v2 observation with its opponent slot zeroed, as in its own training.
-
-Only red's transitions train in versus-best and lag slots.  Each PPO
-iteration collects ``--steps-per-env`` steps in every environment, feeding
-finished episodes to ADR and the match records as they finish, then runs
-one PPO update (``regularized_ppo``: RSL-RL 3.1 PPO plus Ataraxos' two
-reverse-KL penalties, toward the data-collection policy and toward an
-annealed random-policy magnet).  The other PPO defaults are the Optuna
-trial-34 settings of the single-robot position policy, without its entropy
-bonus (the magnet term replaces it).
+Only red's transitions train in versus-best and evaluation slots.  Each
+PPO iteration collects ``--steps-per-env`` steps in every environment,
+feeding finished episodes to ADR and the match records as they finish,
+then runs one PPO update (``regularized_ppo``: RSL-RL 3.1 PPO plus
+Ataraxos' two reverse-KL penalties, toward the data-collection policy and
+toward an annealed random-policy magnet).  The other PPO defaults are the
+Optuna trial-34 settings of the single-robot position policy, without its
+entropy bonus (the magnet term replaces it).
 
 Training starts from random weights; ``--resume`` continues a run
-(weights, optimizer, best policy, lag snapshots, ADR and match records;
-write to a new output directory).
+(weights, optimizer, best policy, evaluation snapshots, ADR and match
+records; write to a new output directory).
 
 Outputs in ``--output-dir``: ``run_info.json``, ``metrics.jsonl`` (one line
 per iteration), checkpoints every ``--checkpoint-interval`` iterations and
@@ -76,12 +77,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume", type=Path, help="continue the 2v2 run that wrote this checkpoint")
     parser.add_argument("--control", choices=("position", "velocity"), default="position")
     parser.add_argument(
-        "--opponent-checkpoint", type=Path, help="play this frozen policy in the versus slots instead of the best policy"
+        "--eval-checkpoint", type=Path, help="frozen reference for the evaluation slots (default: the lagged learner)"
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--num-versus-best-envs", type=int, help="default: a quarter of --num-envs")
-    parser.add_argument("--num-lag-envs", type=int, help="default: a quarter of --num-envs")
+    parser.add_argument("--num-eval-envs", type=int, help="default: a quarter of --num-envs")
     parser.add_argument("--steps-per-env", type=int, default=24)
     parser.add_argument("--iterations", type=int, default=40000, help="last iteration to run")
     parser.add_argument("--checkpoint-interval", type=int, default=100)
@@ -98,9 +99,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--adr-probe-share", type=float, default=0.5, help="share of versus-best episodes that probe")
     parser.add_argument("--gate-window", type=int, default=400, help="matches the learner is judged on")
     parser.add_argument("--gate-threshold", type=float, default=0.55, help="mean match score that promotes it")
-    parser.add_argument("--lag-iterations", type=int, default=500, help="how far back the lag opponent is")
-    parser.add_argument("--snapshot-interval", type=int, default=50, help="iterations between lag snapshots")
-    parser.add_argument("--lag-window", type=int, default=400, help="lag matches in the rolling score")
+    parser.add_argument("--eval-lag-iterations", type=int, default=500, help="how far back the lagged reference is")
+    parser.add_argument("--snapshot-interval", type=int, default=50, help="iterations between lagged snapshots")
+    parser.add_argument("--eval-window", type=int, default=400, help="evaluation matches in the rolling score")
     return parser
 
 
@@ -138,7 +139,7 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
 
     import torch
 
-    from .team_adr import KINDS, PROBE, RED, SELFPLAY
+    from .team_adr import EVAL, KINDS, PROBE, RED, SELFPLAY
 
     if not episodes:
         return {"episodes": 0}
@@ -166,6 +167,18 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
                 part["advantaged_conceded"] = float(conceded[knob].float().mean())
         if index == PROBE:
             part["success"] = part["red_goal"]
+        if index == EVAL:
+            score = 0.5 + 0.5 * episodes["red_goal"][rows].float() - 0.5 * episodes["blue_goal"][rows].float()
+            difficulty = episodes["eval_difficulty"][rows]
+            part["by_difficulty"] = {
+                f"{float(value):g}": {
+                    "episodes": int((difficulty == value).sum()),
+                    "score": float(score[difficulty == value].mean()),
+                    "win": float(episodes["red_goal"][rows][difficulty == value].float().mean()),
+                    "loss": float(episodes["blue_goal"][rows][difficulty == value].float().mean()),
+                }
+                for value in difficulty.unique().tolist()
+            }
         summary[name] = part
     return summary
 
@@ -182,7 +195,7 @@ def run(args: argparse.Namespace) -> int:
     from .regularized_ppo import RegularizedPPO, magnet_coefficient
     from .runtime import policy_module, prepare_output_directory, runner_config
     from .shaping import PotentialShaping, ShapingWeights
-    from .team_adr import LAG, TeamADR
+    from .team_adr import EVAL, TeamADR
     from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TeamSoccerEnv
     from .team_env_cfg import team_soccer_env_cfg
 
@@ -195,13 +208,13 @@ def run(args: argparse.Namespace) -> int:
     )
     num_envs = args.num_envs
     versus = num_envs // 4 if args.num_versus_best_envs is None else args.num_versus_best_envs
-    lagged_envs = num_envs // 4 if args.num_lag_envs is None else args.num_lag_envs
-    selfplay = num_envs - versus - lagged_envs
-    if min(versus, selfplay) < 1 or lagged_envs < 0:
-        raise ValueError("need self-play and versus-best environments (lag slots may be 0)")
-    if args.lag_iterations % args.snapshot_interval:
-        raise ValueError("--lag-iterations must be a multiple of --snapshot-interval")
-    learner_rows = 4 * selfplay + 2 * (versus + lagged_envs)
+    eval_envs = num_envs // 4 if args.num_eval_envs is None else args.num_eval_envs
+    selfplay = num_envs - versus - eval_envs
+    if min(versus, selfplay, eval_envs) < 1:
+        raise ValueError("every kind of slot needs at least one environment")
+    if args.eval_lag_iterations % args.snapshot_interval:
+        raise ValueError("--eval-lag-iterations must be a multiple of --snapshot-interval")
+    learner_rows = 4 * selfplay + 2 * (versus + eval_envs)
     if learner_rows % settings.num_mini_batches:
         raise ValueError("learner rows must divide into the mini-batches")
     output = prepare_output_directory(args.output_dir)
@@ -209,7 +222,7 @@ def run(args: argparse.Namespace) -> int:
     adr = TeamADR(
         num_envs=num_envs,
         num_versus_best_envs=versus,
-        num_lag_envs=lagged_envs,
+        num_eval_envs=eval_envs,
         probe_share=args.adr_probe_share,
         buffer_size=args.adr_buffer_size,
         low_threshold=args.adr_low_threshold,
@@ -217,13 +230,13 @@ def run(args: argparse.Namespace) -> int:
         seed=args.seed,
     )
     gate = BestPolicyGate(window=args.gate_window, threshold=args.gate_threshold)
-    lag = MatchRecord(kind=LAG, window=args.lag_window, current_opponent_only=False)
+    evaluation = MatchRecord(kind=EVAL, window=args.eval_window, current_opponent_only=False)
     resumed: Mapping[str, Any] | None = None
     if args.resume is not None:
         resumed = torch.load(args.resume, map_location="cpu", weights_only=True)
         adr.load_state_dict(resumed["adr_state"])
         gate.load_state_dict(resumed["gate_state"])
-        lag.load_state_dict(resumed["lag_state"])
+        evaluation.load_state_dict(resumed["eval_state"])
     first_iteration = 1 if resumed is None else int(resumed["iter"]) + 1
 
     scene = ManagerBasedRLEnv(
@@ -236,11 +249,11 @@ def run(args: argparse.Namespace) -> int:
     )
     device = env.device
     best_rows = slice(selfplay, selfplay + versus)
-    lag_rows = slice(selfplay + versus, num_envs)
+    eval_rows = slice(selfplay + versus, num_envs)
 
     def learner(value: torch.Tensor) -> torch.Tensor:
         """Rows the learning policy plays: every robot of the self-play
-        environments, then red in the versus-best and lag environments."""
+        environments, then red in the versus-best and evaluation environments."""
 
         tail = value.shape[2:]
         return torch.cat((value[:selfplay].reshape(-1, *tail), value[selfplay:, :2].reshape(-1, *tail)))
@@ -250,18 +263,18 @@ def run(args: argparse.Namespace) -> int:
         return TensorDict({"policy": observation}, batch_size=[observation.shape[0]], device=device)
 
     frozen = None
-    if args.opponent_checkpoint is not None:
-        frozen, frozen_inputs = frozen_actor(args.opponent_checkpoint, args.device)
+    if args.eval_checkpoint is not None:
+        frozen, frozen_inputs = frozen_actor(args.eval_checkpoint, args.device)
         if frozen_inputs not in (POLICY_OBSERVATION_DIM, TEAM_OBSERVATION_DIM):
-            raise ValueError(f"opponent checkpoint reads {frozen_inputs} features")
+            raise ValueError(f"evaluation checkpoint reads {frozen_inputs} features")
 
-    def versus_action(value: torch.Tensor) -> torch.Tensor:
-        """Blue's actions in the versus slots: the best policy's samples, or
-        the frozen checkpoint's mean action."""
+    def eval_action(value: torch.Tensor) -> torch.Tensor:
+        """Blue's actions in the evaluation slots: the lagged learner's
+        samples, or the frozen checkpoint's mean action."""
 
         if frozen is None:
-            return best.act(blue(value, best_rows))
-        observation = value[best_rows, 2:, :frozen_inputs].reshape(-1, frozen_inputs)
+            return lagged.act(blue(value, eval_rows))
+        observation = value[eval_rows, 2:, :frozen_inputs].reshape(-1, frozen_inputs)
         if frozen_inputs == POLICY_OBSERVATION_DIM:
             observation = observation.clone()
             observation[:, SINGLE_ROBOT_OPPONENT_COLUMNS] = 0.0
@@ -307,17 +320,17 @@ def run(args: argparse.Namespace) -> int:
             if name.startswith("actor.") or name == "std"
         }
 
-    # Lag snapshots by iteration, oldest first; the oldest is the opponent.
+    # Lagged snapshots by iteration, oldest first; the oldest is the reference.
     snapshots: dict[int, dict[str, torch.Tensor]]
     if resumed is not None:
         policy.load_state_dict(resumed["model_state_dict"])
         optimizer.load_state_dict(resumed["optimizer_state_dict"])
         best.load_state_dict(resumed["best_state_dict"])
-        snapshots = {int(key): value for key, value in resumed["lag_snapshots"].items()}
+        snapshots = {int(key): value for key, value in resumed["eval_snapshots"].items()}
     else:
         best.load_state_dict(policy.state_dict())
         snapshots = {0: acting_state()}
-    lagged.load_state_dict(snapshots[adr.lag_opponent], strict=False)
+    lagged.load_state_dict(snapshots[adr.eval_opponent], strict=False)
     best.eval()
     lagged.eval()
     policy.train()
@@ -338,9 +351,13 @@ def run(args: argparse.Namespace) -> int:
             "ppo_settings": dataclasses.asdict(settings),
             "selfplay_envs": selfplay,
             "versus_best_envs": versus,
-            "lag_envs": lagged_envs,
+            "eval_envs": eval_envs,
             "control": args.control,
-            "versus_opponent": "best policy" if frozen is None else f"frozen {args.opponent_checkpoint}",
+            "eval_reference": (
+                f"learner {args.eval_lag_iterations} iterations earlier"
+                if frozen is None
+                else f"frozen {args.eval_checkpoint}"
+            ),
             "learner_rows": learner_rows,
             "observation_dim": TEAM_OBSERVATION_DIM,
         },
@@ -355,11 +372,11 @@ def run(args: argparse.Namespace) -> int:
                 "model_state_dict": policy.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "best_state_dict": best.state_dict(),
-                "lag_snapshots": snapshots,
+                "eval_snapshots": snapshots,
                 "iter": iteration,
                 "adr_state": adr.state_dict(),
                 "gate_state": gate.state_dict(),
-                "lag_state": lag.state_dict(),
+                "eval_state": evaluation.state_dict(),
                 "infos": {"observation_dim": TEAM_OBSERVATION_DIM},
             },
             temporary,
@@ -377,11 +394,9 @@ def run(args: argparse.Namespace) -> int:
                     learner_action = algorithm.act(observation)
                     action = torch.empty(num_envs, 4, 12, device=device)
                     action[:selfplay] = learner_action[: 4 * selfplay].reshape(selfplay, 4, 12)
-                    action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + lagged_envs, 2, 12)
-                    action[best_rows, 2:] = versus_action(env.observation).reshape(versus, 2, 12)
-                    if lagged_envs:
-                        lagged_action = lagged.act(blue(env.observation, lag_rows))
-                        action[lag_rows, 2:] = lagged_action.reshape(lagged_envs, 2, 12)
+                    action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + eval_envs, 2, 12)
+                    action[best_rows, 2:] = best.act(blue(env.observation, best_rows)).reshape(versus, 2, 12)
+                    action[eval_rows, 2:] = eval_action(env.observation).reshape(eval_envs, 2, 12)
                     next_observation, reward, done, extras = env.step(action)
                     observation = TensorDict(
                         {"policy": learner(next_observation)}, batch_size=[learner_rows], device=device
@@ -393,7 +408,7 @@ def run(args: argparse.Namespace) -> int:
                         batches.append(episodes)
                         adr.record(episodes)
                         gate.record(episodes)
-                        lag.record(episodes)
+                        evaluation.record(episodes)
             rollout_seconds = time.perf_counter() - started
             update_started = time.perf_counter()
             with torch.no_grad():
@@ -405,22 +420,22 @@ def run(args: argparse.Namespace) -> int:
             update_seconds = time.perf_counter() - update_started
 
             promoted = False
-            if frozen is None and gate.ready():
+            if gate.ready():
                 best.load_state_dict(policy.state_dict())
                 generation = gate.promote()
                 adr.new_opponent(generation)
                 save_best(generation)
                 promoted = True
-            if iteration % args.snapshot_interval == 0:
+            if frozen is None and iteration % args.snapshot_interval == 0:
                 snapshots[iteration] = acting_state()
-                # The opponent is the snapshot lag_iterations back (or the
-                # oldest kept, early on); older snapshots are dropped.
-                target = max(0, iteration - args.lag_iterations)
-                if target != adr.lag_opponent and target in snapshots:
+                # The reference is the snapshot eval_lag_iterations back (or
+                # the oldest kept, early on); older snapshots are dropped.
+                target = max(0, iteration - args.eval_lag_iterations)
+                if target != adr.eval_opponent and target in snapshots:
                     lagged.load_state_dict(snapshots[target], strict=False)
-                    adr.lag_opponent = target
-                    lag.set_opponent(target, clear=False)
-                snapshots = {key: value for key, value in snapshots.items() if key >= adr.lag_opponent}
+                    adr.eval_opponent = target
+                    evaluation.set_opponent(target, clear=False)
+                snapshots = {key: value for key, value in snapshots.items() if key >= adr.eval_opponent}
             episodes_all = (
                 {name: torch.cat([batch[name] for batch in batches]) for name in batches[0]} if batches else {}
             )
@@ -429,7 +444,7 @@ def run(args: argparse.Namespace) -> int:
                 "summary": summarize(episodes_all, env.step_dt),
                 "adr": adr.take_period_metrics(),
                 "gate": gate.take_period_metrics(),
-                "lag": lag.take_period_metrics(),
+                "eval": evaluation.take_period_metrics(),
                 "promoted": promoted,
                 "losses": {name: float(value) for name, value in losses.items()},
                 "magnet_coef": algorithm.magnet_coef,
@@ -462,7 +477,7 @@ def run(args: argparse.Namespace) -> int:
                 f"iteration={iteration} episodes={summary['episodes']} "
                 f"selfplay_goal={summary.get('selfplay', {}).get('advantaged_goal', float('nan')):.3f} "
                 f"probe_success={summary.get('probe', {}).get('success', float('nan')):.3f} "
-                f"lag(vs it {adr.lag_opponent})={score(record['lag']['window_score'])} "
+                f"eval={score(record['eval']['window_score'])} "
                 f"generation={gate.generation} best_window={score(record['gate']['window_score'])} "
                 f"std={record['action_std']:.3f} {ranges} "
                 f"sps={record['timing']['robot_steps_per_second']:.0f}" + (" PROMOTED" if promoted else ""),

@@ -12,7 +12,7 @@ from robot_soccer.league import BestPolicyGate, MatchRecord, match_scores
 from robot_soccer.metrics import initial_geometry
 from robot_soccer.team_adr import (
     BLUE,
-    LAG,
+    EVAL,
     MATCH,
     OTHERS,
     PARAMETER_INDEX,
@@ -51,8 +51,10 @@ def match_episodes(red: list[bool], blue: list[bool], generation: int = 0, kind:
 
 
 def widened(adr: TeamADR) -> TeamADR:
-    """Ranges part-way open, where every knob matters and most starts fit."""
+    """Ranges part-way open, where every knob matters and most starts fit
+    (the lead gate already open)."""
 
+    adr.lead_done = True
     for name, low, high in (
         ("ball_goal_distance_m", 0.5, 4.0),
         ("robot_ball_distance_m", 0.45, 2.5),
@@ -74,19 +76,52 @@ class TeamStartTest(unittest.TestCase):
         self.assertGreater(int((kind[200:] == MATCH).sum()), 70)
         self.assertTrue(bool((start.tags["advantaged_team"][kind == PROBE] == RED).all()))
 
-    def test_lag_slots_play_symmetric_matches_against_the_snapshot(self) -> None:
-        adr = TeamADR(num_envs=400, num_versus_best_envs=100, num_lag_envs=100, seed=3)
-        adr.opponent_generation, adr.lag_opponent = 2, 450
-        start = adr(torch.arange(400))
+    def test_evaluation_slots_play_fixed_difficulties_against_the_reference(self) -> None:
+        adr = TeamADR(num_envs=1000, num_versus_best_envs=100, num_eval_envs=700, seed=3)
+        adr.opponent_generation, adr.eval_opponent = 2, 450
+        start = adr(torch.arange(1000))
         kind, opponent = start.tags["kind"], start.tags["opponent"]
         self.assertTrue(bool((kind[:200] == SELFPLAY).all() and (opponent[:200] == -1).all()))
         self.assertTrue(bool(((kind[200:300] == PROBE) | (kind[200:300] == MATCH)).all()))
         self.assertTrue(bool((opponent[200:300] == 2).all()))
-        self.assertTrue(bool((kind[300:] == LAG).all() and (opponent[300:] == 450).all()))
-        # Symmetric starts: no attacking team, no knob values.
-        self.assertTrue(bool((start.tags["advantaged_team"][300:] == -1).all()))
-        self.assertTrue(bool(start.tags["knob_values"][300:].isnan().all()))
+        self.assertTrue(bool((kind[300:] == EVAL).all() and (opponent[300:] == 450).all()))
+        self.assertTrue(bool((start.tags["eval_difficulty"][:300] == -1).all()))
         self.assertTrue(bool(start_is_legal(start.robot_xy[300:].double(), start.ball_xy[300:].double()).all()))
+        # ADR-style starts inside each difficulty's fixed ranges, either team
+        # attacking (the gate being closed does not narrow them).
+        difficulty = start.tags["eval_difficulty"][300:].double()
+        advantaged = start.tags["advantaged_team"][300:]
+        values = start.tags["knob_values"][300:].double()
+        for level in (0.25, 0.5, 1.0):
+            rows = (difficulty == level) & (advantaged >= 0)
+            self.assertGreater(int(rows.sum()), 150, level)
+            ranges = TeamADR.difficulty_ranges(level)
+            inside = (values[rows] >= ranges[:, 0] - 1e-4) & (values[rows] <= ranges[:, 1] + 1e-4)
+            self.assertTrue(bool(inside.all()), level)
+        self.assertGreater(int((advantaged == RED).sum()), 250)
+        self.assertGreater(int((advantaged == BLUE).sum()), 250)
+        self.assertGreater(float(values[:, PARAMETER_INDEX["ball_goal_distance_m"]].nan_to_num(0.0).max()), 4.0)
+
+    def test_the_lead_knob_opens_first(self) -> None:
+        adr = TeamADR(num_envs=400, num_versus_best_envs=200, seed=11)
+        adr.set_range("facing_error_deg", 0.0, 90.0)
+        adr.set_range("robot_ball_distance_m", 0.4, 2.0)
+        start = adr(torch.arange(400))
+        probe = start.tags["kind"] == PROBE
+        self.assertTrue(bool((start.tags["probe_knob"][probe] == PARAMETER_INDEX["robot_ball_distance_m"]).all()))
+        # Every other knob, the team knob included, stays at its start.
+        values = start.tags["knob_values"][start.tags["advantaged_team"] >= 0].double()
+        self.assertTrue(bool((values[:, PARAMETER_INDEX["facing_error_deg"]] == 0.0).all()))
+        torch.testing.assert_close(values[:, OTHERS], torch.full((values.shape[0],), 6.0, dtype=torch.float64),
+                                   atol=1e-4, rtol=0)
+        self.assertGreater(float(values[:, PARAMETER_INDEX["robot_ball_distance_m"]].max()), 1.5)
+        # Reaching lead_until opens the gate for good.
+        adr.set_range("robot_ball_distance_m", 0.4, 4.0)
+        start = adr(torch.arange(400))
+        self.assertTrue(adr.lead_done)
+        probe = start.tags["kind"] == PROBE
+        self.assertGreater(len(set(start.tags["probe_knob"][probe].tolist())), 3)
+        self.assertGreater(float(start.tags["knob_values"][:, PARAMETER_INDEX["facing_error_deg"]].nan_to_num(0.0).max()), 10.0)
 
     def test_the_start_point_is_the_single_robot_start_with_everyone_else_far(self) -> None:
         start = TeamADR(num_envs=200, num_versus_best_envs=0, seed=4)(torch.arange(200))
@@ -184,7 +219,9 @@ class TeamADRTest(unittest.TestCase):
         adr = TeamADR(num_envs=8, num_versus_best_envs=4, buffer_size=4, seed=5)
         adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 6))
         other = TeamADR(num_envs=8, num_versus_best_envs=4, buffer_size=4, seed=9)
+        adr.lead_done = True
         other.load_state_dict(adr.state_dict())
+        self.assertTrue(other.lead_done)
         self.assertTrue(torch.equal(adr.ranges(), other.ranges()))
         self.assertTrue(torch.equal(adr(torch.arange(8)).robot_xy, other(torch.arange(8)).robot_xy))
 
@@ -194,7 +231,7 @@ class BestPolicyGateTest(unittest.TestCase):
         episodes = match_episodes([True, False, False], [False, True, False])
         self.assertEqual(match_scores(episodes, MATCH, 0), [1.0, 0.0, 0.5])
         self.assertEqual(match_scores(episodes, MATCH, 1), [])
-        self.assertEqual(match_scores(episodes, LAG, 0), [])
+        self.assertEqual(match_scores(episodes, EVAL, 0), [])
         self.assertEqual(match_scores(probe_episodes("ball_goal_distance_m", UPPER, [True]), MATCH, 0), [])
 
     def test_promotes_only_on_a_full_winning_window(self) -> None:
@@ -217,19 +254,19 @@ class BestPolicyGateTest(unittest.TestCase):
         self.assertEqual((metrics["wins"], metrics["losses"], metrics["draws"]), (10, 10, 0))
 
 
-class LagRecordTest(unittest.TestCase):
+class EvaluationRecordTest(unittest.TestCase):
     def test_the_window_carries_over_when_the_snapshot_advances(self) -> None:
-        lag = MatchRecord(kind=LAG, window=10, current_opponent_only=False)
+        lag = MatchRecord(kind=EVAL, window=10, current_opponent_only=False)
         lag.set_opponent(0, clear=True)
-        lag.record(match_episodes([True] * 5, [False] * 5, generation=0, kind=LAG))
-        # Matches against the best policy are not lag matches.
+        lag.record(match_episodes([True] * 5, [False] * 5, generation=0, kind=EVAL))
+        # Matches against the best policy are not evaluation matches.
         lag.record(match_episodes([False] * 4, [True] * 4, generation=0, kind=MATCH))
         self.assertEqual(lag.mean(), 1.0)
         lag.set_opponent(50, clear=False)
         # Matches that started against the previous snapshot still count
         # (dropping them would drop the long ones).
-        lag.record(match_episodes([False] * 2, [True] * 2, generation=0, kind=LAG))
-        lag.record(match_episodes([False] * 3, [False] * 3, generation=50, kind=LAG))
+        lag.record(match_episodes([False] * 2, [True] * 2, generation=0, kind=EVAL))
+        lag.record(match_episodes([False] * 3, [False] * 3, generation=50, kind=EVAL))
         self.assertAlmostEqual(lag.mean() or 0.0, (5 + 1.5) / 10)
         self.assertEqual(lag.take_period_metrics()["matches"], 10)
 

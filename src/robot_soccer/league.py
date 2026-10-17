@@ -1,8 +1,9 @@
 """Rolling match records: when the learner replaces the best policy, and
-whether it beats its own past.
+how it does against its evaluation reference.
 
-Matches start symmetric (``team_adr.match_starts``), so two equally strong
-policies score 0.5 on average (red's score: win 1, draw 0.5, loss 0).  A
+Matches start symmetric (``team_adr.match_starts``) and evaluation
+episodes pick the attacking team at random, so two equally strong policies
+score 0.5 on average (red's score: win 1, draw 0.5, loss 0).  A
 ``MatchRecord`` keeps red's scores in the last ``window`` matches of one
 episode kind.  Episodes tag the opponent they started against
 (``opponent``); with ``current_opponent_only`` the record ignores episodes
@@ -14,14 +15,15 @@ that started against another opponent than the current one.
   weights and calls ``promote``, which starts a new generation and an
   empty window).  With a 400-match window, a learner no better than the
   best policy reaches 0.55 only by chance (about 2 standard errors).
-- the lag record (kind ``lag``, opponent = the iteration of the snapshot
-  being played): the learner against itself a fixed number of iterations
-  ago, the training-time measure of progress.  Above 0.5 the learner beats
-  its past; the window carries over when the snapshot advances.  It counts
-  every lag match: the snapshot advances every 50 iterations (1200 steps)
-  and a match lasts up to 1000, so dropping matches that straddle an
-  advance would mostly drop long ones (draws) and bias the score, while
-  the snapshots on either side differ little.
+- the evaluation record (kind ``eval``): the learner against its
+  reference (itself a fixed number of iterations ago, or a frozen
+  checkpoint), the training-time measure of progress; above 0.5 the
+  learner is the stronger.  The window carries over when a lagged
+  reference advances, and every evaluation match counts: the snapshot
+  advances every 50 iterations (1200 steps) and a match lasts up to 1000,
+  so dropping matches that straddle an advance would mostly drop long ones
+  (draws) and bias the score, while the snapshots on either side differ
+  little.
 """
 
 from __future__ import annotations

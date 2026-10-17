@@ -6,7 +6,7 @@ Four robots play in every environment: robots 0 and 1 are the red team,
 for the whole run, in this order:
 
 - self-play slots (the first ``num_envs - num_versus_best_envs -
-  num_lag_envs``): the learning policy plays all four robots.  Every
+  num_eval_envs``): the learning policy plays all four robots.  Every
   episode is a ``selfplay`` episode drawn from the current ADR ranges, with
   one team, chosen at random, as the attacking team the ranges describe.
 - versus-best slots (the next ``num_versus_best_envs``): the learning
@@ -15,10 +15,12 @@ for the whole run, in this order:
   pinned at one edge of its range, success = red scores) or a ``match`` (a
   symmetric random start, scored win/draw/loss).  Matches decide when the
   learner replaces the best policy; probes move the ADR ranges.
-- lag slots (the last ``num_lag_envs``): the learning policy plays red and
-  its own snapshot from a fixed number of iterations earlier plays blue,
-  always from a symmetric match start (``lag`` episodes): whether the
-  learner beats its past self is the measure of progress.
+- evaluation slots (the last ``num_eval_envs``): the learning policy plays
+  red and a reference opponent plays blue, always from a symmetric match
+  start (``eval`` episodes); the score there is the measure of progress.
+  The reference is the learner's own snapshot from a fixed number of
+  iterations earlier, or, for hyperparameter tuning, a frozen checkpoint
+  (the trainer chooses; ADR never sees these episodes).
 
 The knobs are the five knobs of the single-robot ADR (``adr.PARAMETERS``,
 same limits, start values and steps), which place the ball and one lead
@@ -40,8 +42,17 @@ pins one knob at one edge.  Once that edge has ``buffer_size`` probe
 results, a success rate at or above ``high_threshold`` moves it one step
 outward and one at or below ``low_threshold`` one step inward, with steps
 that grow away from the start (``ADRParameter.step_at``).  There is no
-lead knob and no fixed-difficulty evaluation: matches against the best
-policy take their place.
+fixed-difficulty evaluation: matches take its place.
+
+As in the single-robot ADR, a lead knob (``lead_parameter``, the robot's
+distance from the ball by default) is widened first: until its upper edge
+reaches ``lead_until``, it is the only knob probed and every other knob,
+the team knob included, stays at its start value in training and probe
+episodes.  So the first stage is the single-robot task with everyone else
+6 m away, and the attacker learns to cover distance to the ball before the
+angles make the approach awkward and the other robots crowd it (without
+the gate, the angles and the team knob opened first and the distance knobs
+stalled at 2-3.5 m).  Once the gate opens it stays open.
 
 Starts that do not fit (robots off the field, closer than
 ``ROBOT_SEPARATION_M`` to each other or closer than
@@ -55,7 +66,7 @@ Every start carries tags that come back in the finished-episode records:
 lead attacker's five single-robot values and the other robots' nearest
 distance to the ball; NaN for match starts) and ``opponent`` (which blue
 policy the episode started against: the best policy's generation in
-versus-best slots, the snapshot's iteration in lag slots; results against
+versus-best slots, the reference's id in evaluation slots; results against
 an earlier opponent are ignored).
 """
 
@@ -63,14 +74,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 
 from .adr import LOWER, PARAMETERS as SINGLE_ROBOT_PARAMETERS, UPPER, ADRParameter, reset_geometry
 
-KINDS = ("selfplay", "probe", "match", "lag")
-SELFPLAY, PROBE, MATCH, LAG = range(len(KINDS))
+KINDS = ("selfplay", "probe", "match", "eval")
+SELFPLAY, PROBE, MATCH, EVAL = range(len(KINDS))
 RED, BLUE = 0, 1
 NUM_ROBOTS = 4
 # Team of each robot slot.
@@ -215,33 +226,44 @@ class TeamADR:
         *,
         num_envs: int,
         num_versus_best_envs: int,
-        num_lag_envs: int = 0,
+        num_eval_envs: int = 0,
         probe_share: float = 0.5,
         buffer_size: int = 64,
         low_threshold: float = 0.2,
         high_threshold: float = 0.4,
         seed: int = 0,
+        lead_parameter: str | None = "robot_ball_distance_m",
+        lead_until: float = 4.0,
+        eval_difficulties: Sequence[float] = (0.25, 0.5, 1.0),
     ) -> None:
-        if min(num_versus_best_envs, num_lag_envs) < 0 or num_versus_best_envs + num_lag_envs > num_envs:
-            raise ValueError("versus-best and lag slots must fit in num_envs")
+        if min(num_versus_best_envs, num_eval_envs) < 0 or num_versus_best_envs + num_eval_envs > num_envs:
+            raise ValueError("versus-best and evaluation slots must fit in num_envs")
         if not 0.0 <= probe_share <= 1.0:
             raise ValueError("probe_share must be in [0, 1]")
         if not 0.0 <= low_threshold < high_threshold <= 1.0:
             raise ValueError("need 0 <= low_threshold < high_threshold <= 1")
         if buffer_size < 1:
             raise ValueError("buffer_size must be positive")
-        self.first_versus_best_env = num_envs - num_versus_best_envs - num_lag_envs
-        self.first_lag_env = num_envs - num_lag_envs
+        if lead_parameter is not None and lead_parameter not in PARAMETER_INDEX:
+            raise ValueError(f"unknown lead knob {lead_parameter}")
+        if not eval_difficulties or any(not 0.0 <= value <= 1.0 for value in eval_difficulties):
+            raise ValueError("evaluation difficulties must be in [0, 1]")
+        self.lead_index = None if lead_parameter is None else PARAMETER_INDEX[lead_parameter]
+        self.lead_until = float(lead_until)
+        self.lead_done = lead_parameter is None
+        self.eval_difficulties = tuple(float(value) for value in eval_difficulties)
+        self.first_versus_best_env = num_envs - num_versus_best_envs - num_eval_envs
+        self.first_eval_env = num_envs - num_eval_envs
         self.probe_share = float(probe_share)
         self.buffer_size = int(buffer_size)
         self.low_threshold = float(low_threshold)
         self.high_threshold = float(high_threshold)
         self.generator = torch.Generator().manual_seed(int(seed))
-        # Which best policy versus-best episodes start against, and the
-        # iteration of the snapshot lag episodes start against (both set by
+        # Which best policy versus-best episodes start against, and the id
+        # of the reference evaluation episodes start against (both set by
         # the trainer).
         self.opponent_generation = 0
-        self.lag_opponent = 0
+        self.eval_opponent = 0
         self._ranges = torch.tensor([[p.start, p.start] for p in PARAMETERS], dtype=torch.float64)
         shape = (len(PARAMETERS), 2)
         self._buffer_count = torch.zeros(shape, dtype=torch.long)
@@ -265,22 +287,45 @@ class TeamADR:
             raise ValueError("low must not exceed high")
         self._ranges[PARAMETER_INDEX[name]] = torch.tensor([low, high], dtype=torch.float64)
 
+    @staticmethod
+    def difficulty_ranges(difficulty: float) -> torch.Tensor:
+        """``[6,2]`` fixed ranges of evaluation difficulty ``difficulty``:
+        each knob from its start value ``difficulty`` of the way to each
+        limit (0: the start point, 1: the full limits), as in the
+        single-robot ADR.  They depend on the difficulty alone, so scores
+        there compare across runs."""
+
+        if not 0.0 <= difficulty <= 1.0:
+            raise ValueError("difficulty must be in [0, 1]")
+        return torch.tensor(
+            [
+                [p.start - difficulty * (p.start - p.minimum), p.start + difficulty * (p.maximum - p.start)]
+                for p in PARAMETERS
+            ],
+            dtype=torch.float64,
+        )
+
+    def _open_gate_if_due(self) -> None:
+        if not self.lead_done and float(self._ranges[self.lead_index, UPPER]) >= self.lead_until:
+            self.lead_done = True
+
     def __call__(self, env_ids: torch.Tensor) -> TeamStart:
         """Starts for new episodes in ``env_ids``, in that order."""
 
+        self._open_gate_if_due()
         ids = env_ids.detach().cpu().long()
         count = int(ids.numel())
         generator = self.generator
-        lag = ids >= self.first_lag_env
-        versus_best = (ids >= self.first_versus_best_env) & ~lag
+        evaluation = ids >= self.first_eval_env
+        versus_best = (ids >= self.first_versus_best_env) & ~evaluation
         kind = torch.full((count,), SELFPLAY, dtype=torch.long)
         probe_draw = torch.rand(count, generator=generator, dtype=torch.float64) < self.probe_share
         kind[versus_best] = MATCH
         kind[versus_best & probe_draw] = PROBE
-        kind[lag] = LAG
+        kind[evaluation] = EVAL
         opponent = torch.full((count,), -1, dtype=torch.long)
         opponent[versus_best] = self.opponent_generation
-        opponent[lag] = self.lag_opponent
+        opponent[evaluation] = self.eval_opponent
         advantaged = torch.randint(0, 2, (count,), generator=generator)
         advantaged[kind == PROBE] = RED
         lead = 2 * advantaged + torch.randint(0, 2, (count,), generator=generator)
@@ -289,6 +334,23 @@ class TeamADR:
         high = self._ranges[:, 1].expand(count, -1).clone()
         knob = torch.randint(0, len(PARAMETERS), (count,), generator=generator)
         edge = torch.randint(0, 2, (count,), generator=generator)
+        if not self.lead_done:
+            # Only the lead knob is probed; the others stay at their starts.
+            knob[:] = self.lead_index
+            starts = torch.tensor([p.start for p in PARAMETERS], dtype=torch.float64)
+            others = torch.ones(len(PARAMETERS), dtype=torch.bool)
+            others[self.lead_index] = False
+            low[:, others] = starts[others]
+            high[:, others] = starts[others]
+        # Evaluation episodes: a fixed difficulty's ranges, either team attacking.
+        difficulty = torch.full((count,), -1.0, dtype=torch.float64)
+        eval_rows = torch.nonzero(kind == EVAL).flatten()
+        if eval_rows.numel():
+            choice = torch.randint(0, len(self.eval_difficulties), (int(eval_rows.numel()),), generator=generator)
+            difficulty[eval_rows] = torch.tensor(self.eval_difficulties, dtype=torch.float64)[choice]
+            fixed = torch.stack([self.difficulty_ranges(float(value)) for value in difficulty[eval_rows]])
+            low[eval_rows] = fixed[:, :, 0]
+            high[eval_rows] = fixed[:, :, 1]
         probe_rows = torch.nonzero(kind == PROBE).flatten()
         pinned = self._ranges[knob[probe_rows], edge[probe_rows]]
         low[probe_rows, knob[probe_rows]] = pinned
@@ -303,7 +365,7 @@ class TeamADR:
             drawn[:, :OTHERS], draw_low[:, OTHERS], draw_high[:, OTHERS], lead.repeat_interleave(copies), generator
         )
         fits = fits.view(count, copies)
-        symmetric_kind = (kind == MATCH) | (kind == LAG)
+        symmetric_kind = kind == MATCH
         legal = fits.any(dim=1) | symmetric_kind
         chosen = torch.arange(count) * copies + fits.to(torch.uint8).argmax(dim=1)
         values, robot, yaw, ball, red_side = drawn[chosen], robot[chosen], yaw[chosen], ball[chosen], red_side[chosen]
@@ -315,7 +377,7 @@ class TeamADR:
         others[torch.arange(count), lead] = False
         to_ball = torch.linalg.vector_norm(robot - ball[:, None], dim=-1)
         values[:, OTHERS] = torch.where(others, to_ball, torch.full_like(to_ball, math.inf)).amin(dim=1)
-        # Unplaceable starts, matches and lag episodes take a symmetric random start.
+        # Unplaceable starts and matches take a symmetric random start.
         symmetric = ~legal | symmetric_kind
         kind[stuck_probe] = MATCH
         rows = torch.nonzero(symmetric).flatten()
@@ -339,6 +401,7 @@ class TeamADR:
                 "probe_edge": edge,
                 "knob_values": values.float(),
                 "opponent": opponent,
+                "eval_difficulty": difficulty.float(),
             },
         )
 
@@ -374,6 +437,7 @@ class TeamADR:
             if self._move(index, edge, direction):
                 self._period_moves[index, edge] += direction
                 moves += 1
+                self._open_gate_if_due()
         return moves
 
     def _move(self, index: int, edge: int, direction: int) -> bool:
@@ -420,7 +484,7 @@ class TeamADR:
             knobs[parameter.name] = knob
         for tensor in (self._period_results, self._period_successes, self._period_moves, self._period_unplaced):
             tensor.zero_()
-        return {"opponent_generation": self.opponent_generation, "knobs": knobs}
+        return {"opponent_generation": self.opponent_generation, "lead_done": self.lead_done, "knobs": knobs}
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -429,7 +493,8 @@ class TeamADR:
             "buffer_count": self._buffer_count.tolist(),
             "buffer_successes": self._buffer_successes.tolist(),
             "opponent_generation": self.opponent_generation,
-            "lag_opponent": self.lag_opponent,
+            "eval_opponent": self.eval_opponent,
+            "lead_done": self.lead_done,
             "generator_state": self.generator.get_state(),
         }
 
@@ -440,5 +505,6 @@ class TeamADR:
         self._buffer_count = torch.tensor(state["buffer_count"], dtype=torch.long)
         self._buffer_successes = torch.tensor(state["buffer_successes"], dtype=torch.long)
         self.opponent_generation = int(state["opponent_generation"])
-        self.lag_opponent = int(state["lag_opponent"])
+        self.eval_opponent = int(state["eval_opponent"])
+        self.lead_done = self.lead_index is None or bool(state["lead_done"])
         self.generator.set_state(state["generator_state"])

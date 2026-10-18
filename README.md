@@ -10,4 +10,13 @@ The full progress report is available in [Report.md](Report.md).
 - [Automatic Isaac Lab playback](assets/videos/world_anchored_motion_prior.mp4)
 - [Reproducibility tools](tools/reporting/)
 
-Large checkpoints and raw simulation outputs are not stored in this report repository.
+## Shared Stage C checkpoint
+
+[Stage C iteration 300 and its frozen low policy](shared_checkpoints/stage_c_300/)
+are published on this independent sharing branch under an explicit owner
+exception. The pair is a single-agent no-Kick baseline, with 3244/3392 strict
+goals in the documented 400-high-step evaluation; it is not Franklin's
+direct-joint model or a qualified 1v1 policy. The download notes include hashes,
+controller requirements and known limitations.
+
+Other checkpoints and raw simulation outputs are not stored in this report repository.

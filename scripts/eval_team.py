@@ -55,7 +55,7 @@ def main() -> None:
 
     count = args.episodes
     # Reconfigured per condition below; one environment serves them all.
-    adr = TeamADR(num_envs=count, num_versus_best_envs=0, seed=args.seed, lead_parameter=None)
+    adr = TeamADR(num_envs=count, num_versus_best_envs=0, seed=args.seed, lead_stages=())
     scene = ManagerBasedRLEnv(
         cfg=team_soccer_env_cfg(control=args.control, num_envs=count, seed=args.seed, device=args.device)
     )

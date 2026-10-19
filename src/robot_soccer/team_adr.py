@@ -27,13 +27,15 @@ same limits, start values and steps), which place the ball and one lead
 attacker exactly as a single-robot start (``adr.reset_geometry``), plus one
 team knob:
 
-- ``others_ball_distance_m``: how far each of the other three robots (the
-  lead attacker's teammate and both defenders) starts from the ball; it
-  starts at 6 m, so the easiest start is the single-robot start with
-  everyone else out of the way.
+- ``others_ball_distance_m``: how close to the ball the other three
+  robots (the lead attacker's teammate and both defenders) may start: each
+  stands anywhere on the field at least that far from the ball, or as far
+  as the field allows when nowhere is that far (a ball in the middle has
+  nothing 6 m away).  It starts at 6 m, so the easiest start is the
+  single-robot start with everyone else out of the way.
 
-The other robots stand anywhere around the ball at that distance, facing
-anywhere.  The lead attacker is either robot of the attacking team.
+The other robots face anywhere.  The lead attacker is either robot of the
+attacking team.
 
 ADR moves the ranges as in the single-robot ADR (``adr``; OpenAI arXiv
 1910.07113, Section 5): every range starts as its start point, training
@@ -44,15 +46,19 @@ outward and one at or below ``low_threshold`` one step inward, with steps
 that grow away from the start (``ADRParameter.step_at``).  There is no
 fixed-difficulty evaluation: matches take its place.
 
-As in the single-robot ADR, a lead knob (``lead_parameter``, the robot's
-distance from the ball by default) is widened first: until its upper edge
-reaches ``lead_until``, it is the only knob probed and every other knob,
-the team knob included, stays at its start value in training and probe
-episodes.  So the first stage is the single-robot task with everyone else
-6 m away, and the attacker learns to cover distance to the ball before the
-angles make the approach awkward and the other robots crowd it (without
-the gate, the angles and the team knob opened first and the distance knobs
-stalled at 2-3.5 m).  Once the gate opens it stays open.
+The knobs open in stages (``lead_stages``), extending the single-robot
+ADR's lead knob: first the robot's distance from the ball alone, until its
+upper edge reaches 4 m, then the ball's distance from the goal alone, until
+4 m, then every knob.  During a stage only its knob is probed; knobs opened
+in earlier stages are drawn from their ranges and every other knob, the
+team knob included, stays at its start value in training and probe
+episodes.  So the early stages are the single-robot task with everyone
+else 6 m away.  Without the stages the knobs couple: with no lead, the
+angles and the team knob opened first and the distance knobs stalled at
+2-3.5 m; with only the robot-ball lead, the other robots closed in from 6
+to 0.6 m right after it (while the ball still sat by the goal, where any
+crowd loses) and the ball-goal distance then stalled at 1.5-2 m.  Once
+every stage has opened they stay open.
 
 Starts that do not fit (robots off the field, closer than
 ``ROBOT_SEPARATION_M`` to each other or closer than
@@ -63,7 +69,7 @@ other start that does not fit takes a match start.
 Every start carries tags that come back in the finished-episode records:
 ``kind``, ``advantaged_team`` (the attacking team: 0 red, 1 blue, -1 none),
 ``probe_knob`` and ``probe_edge`` (-1 if not a probe), ``knob_values`` (the
-lead attacker's five single-robot values and the other robots' nearest
+lead attacker's five single-robot values and the other robots' minimum
 distance to the ball; NaN for match starts) and ``opponent`` (which blue
 policy the episode started against: the best policy's generation in
 versus-best slots, the reference's id in evaluation slots; results against
@@ -104,9 +110,10 @@ BALL_FIELD_LIMIT_XY = (3.97, 2.15)
 # 0.7 m long), and base-to-ball distance every robot starts clear of the ball.
 ROBOT_SEPARATION_M = 0.8
 ROBOT_BALL_CLEARANCE_M = 0.4
-# Spots drawn per robot and whole starts drawn per episode before a start
-# counts as unplaceable, and redraws of a match start before it falls back.
-_ROBOT_CANDIDATES = 16
+# Spots drawn per other robot and whole starts drawn per episode before a
+# start counts as unplaceable, and redraws of a match start before it falls
+# back.
+_OTHER_CANDIDATES = 32
 _START_CANDIDATES = 32
 _PLACEMENT_RETRIES = 64
 
@@ -144,21 +151,21 @@ def start_is_legal(robot_xy: torch.Tensor, ball_xy: torch.Tensor) -> torch.Tenso
 
 def team_starts(
     values: torch.Tensor,
-    others_low: torch.Tensor,
-    others_high: torch.Tensor,
     lead: torch.Tensor,
     generator: torch.Generator,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Starts whose ball and lead attacker (robot slot ``lead``, ``[n]``)
-    realize the single-robot knob ``values`` (``[n,5]``), with every other
-    robot drawn ``[others_low, others_high]`` from the ball: of
-    ``_ROBOT_CANDIDATES`` spots drawn at once (distance and angle around the
-    ball), the first that fits next to the robots already placed.  Returns
-    robot xy ``[n,4,2]``, yaw ``[n,4]``, ball xy ``[n,2]``, red's goal side
-    ``[n]`` and ``[n]`` whether everything fitted."""
+    realize the single-robot knobs (``values[:, :5]``), with every other
+    robot anywhere on the field at least ``values[:, OTHERS]`` from the
+    ball: of ``_OTHER_CANDIDATES`` spots drawn uniformly over the field, the
+    first that is that far and clear of the robots already placed, or, when
+    none is that far (a central ball has nothing 6 m away), the farthest
+    clear one.  Returns robot xy ``[n,4,2]``, yaw ``[n,4]``, ball xy
+    ``[n,2]``, red's goal side ``[n]`` and ``[n]`` whether everything
+    fitted."""
 
     count = values.shape[0]
-    single, legal = reset_geometry(values, generator)
+    single, legal = reset_geometry(values[:, :OTHERS], generator)
     rows = torch.arange(count)
     ball = single.ball_xy.double()
     robot = torch.zeros(count, NUM_ROBOTS, 2, dtype=torch.float64)
@@ -167,18 +174,20 @@ def team_starts(
     yaw[rows, lead] = single.robot_yaw.double()
     placed = torch.zeros(count, NUM_ROBOTS, dtype=torch.bool)
     placed[rows, lead] = True
-    shape = (count, _ROBOT_CANDIDATES)
+    minimum = values[:, OTHERS].double()
+    limit = torch.tensor(ROBOT_FIELD_LIMIT_XY, dtype=torch.float64)
     for slot in range(NUM_ROBOTS):
-        radius = _uniform(shape, others_low[:, None], others_high[:, None], generator)
-        around = _uniform(shape, -math.pi, math.pi, generator)
-        candidate = ball[:, None] + radius[..., None] * torch.stack((torch.cos(around), torch.sin(around)), dim=-1)
-        fits = (candidate[..., 0].abs() <= ROBOT_FIELD_LIMIT_XY[0]) & (candidate[..., 1].abs() <= ROBOT_FIELD_LIMIT_XY[1])
+        candidate = _uniform((count, _OTHER_CANDIDATES, 2), -limit, limit, generator)
+        to_ball = torch.linalg.vector_norm(candidate - ball[:, None], dim=-1)
         gap = torch.linalg.vector_norm(robot[:, None] - candidate[:, :, None], dim=-1)
         gap = torch.where(placed[:, None], gap, torch.full_like(gap, math.inf))
-        fits &= gap.amin(dim=2) >= ROBOT_SEPARATION_M
+        clear = (gap.amin(dim=2) >= ROBOT_SEPARATION_M) & (to_ball >= ROBOT_BALL_CLEARANCE_M)
+        far_enough = clear & (to_ball >= minimum[:, None])
+        # The first spot far enough, else the farthest clear one.
+        farthest = torch.where(clear, to_ball, torch.full_like(to_ball, -1.0)).argmax(dim=1)
+        choice = torch.where(far_enough.any(dim=1), far_enough.to(torch.uint8).argmax(dim=1), farthest)
         free = ~placed[:, slot]
-        found = fits.any(dim=1) & free
-        choice = fits.to(torch.uint8).argmax(dim=1)
+        found = clear.any(dim=1) & free
         robot[found, slot] = candidate[found, choice[found]]
         placed[found, slot] = True
         legal &= found | ~free
@@ -232,8 +241,7 @@ class TeamADR:
         low_threshold: float = 0.2,
         high_threshold: float = 0.4,
         seed: int = 0,
-        lead_parameter: str | None = "robot_ball_distance_m",
-        lead_until: float = 4.0,
+        lead_stages: Sequence[tuple[str, float]] = (("robot_ball_distance_m", 4.0), ("ball_goal_distance_m", 4.0)),
         eval_difficulties: Sequence[float] = (0.25, 0.5, 1.0),
     ) -> None:
         if min(num_versus_best_envs, num_eval_envs) < 0 or num_versus_best_envs + num_eval_envs > num_envs:
@@ -244,13 +252,14 @@ class TeamADR:
             raise ValueError("need 0 <= low_threshold < high_threshold <= 1")
         if buffer_size < 1:
             raise ValueError("buffer_size must be positive")
-        if lead_parameter is not None and lead_parameter not in PARAMETER_INDEX:
-            raise ValueError(f"unknown lead knob {lead_parameter}")
+        if any(name not in PARAMETER_INDEX for name, _ in lead_stages):
+            raise ValueError(f"unknown knob in lead stages {lead_stages}")
         if not eval_difficulties or any(not 0.0 <= value <= 1.0 for value in eval_difficulties):
             raise ValueError("evaluation difficulties must be in [0, 1]")
-        self.lead_index = None if lead_parameter is None else PARAMETER_INDEX[lead_parameter]
-        self.lead_until = float(lead_until)
-        self.lead_done = lead_parameter is None
+        # (knob index, the upper edge that ends its stage), and the current
+        # stage (len(lead_stages): every knob open).
+        self.lead_stages = tuple((PARAMETER_INDEX[name], float(until)) for name, until in lead_stages)
+        self.lead_stage = 0
         self.eval_difficulties = tuple(float(value) for value in eval_difficulties)
         self.first_versus_best_env = num_envs - num_versus_best_envs - num_eval_envs
         self.first_eval_env = num_envs - num_eval_envs
@@ -305,9 +314,18 @@ class TeamADR:
             dtype=torch.float64,
         )
 
+    @property
+    def lead_done(self) -> bool:
+        """Whether every lead stage has opened (all knobs probed and drawn)."""
+
+        return self.lead_stage >= len(self.lead_stages)
+
     def _open_gate_if_due(self) -> None:
-        if not self.lead_done and float(self._ranges[self.lead_index, UPPER]) >= self.lead_until:
-            self.lead_done = True
+        while not self.lead_done:
+            index, until = self.lead_stages[self.lead_stage]
+            if float(self._ranges[index, UPPER]) < until:
+                break
+            self.lead_stage += 1
 
     def __call__(self, env_ids: torch.Tensor) -> TeamStart:
         """Starts for new episodes in ``env_ids``, in that order."""
@@ -335,13 +353,15 @@ class TeamADR:
         knob = torch.randint(0, len(PARAMETERS), (count,), generator=generator)
         edge = torch.randint(0, 2, (count,), generator=generator)
         if not self.lead_done:
-            # Only the lead knob is probed; the others stay at their starts.
-            knob[:] = self.lead_index
+            # Only the stage's knob is probed; knobs of earlier stages keep
+            # their ranges and every other knob stays at its start.
+            knob[:] = self.lead_stages[self.lead_stage][0]
             starts = torch.tensor([p.start for p in PARAMETERS], dtype=torch.float64)
-            others = torch.ones(len(PARAMETERS), dtype=torch.bool)
-            others[self.lead_index] = False
-            low[:, others] = starts[others]
-            high[:, others] = starts[others]
+            held = torch.ones(len(PARAMETERS), dtype=torch.bool)
+            for index, _ in self.lead_stages[: self.lead_stage + 1]:
+                held[index] = False
+            low[:, held] = starts[held]
+            high[:, held] = starts[held]
         # Evaluation episodes: a fixed difficulty's ranges, either team attacking.
         difficulty = torch.full((count,), -1.0, dtype=torch.float64)
         eval_rows = torch.nonzero(kind == EVAL).flatten()
@@ -361,9 +381,7 @@ class TeamADR:
         copies = _START_CANDIDATES
         draw_low, draw_high = low.repeat_interleave(copies, 0), high.repeat_interleave(copies, 0)
         drawn = _uniform((count * copies, len(PARAMETERS)), draw_low, draw_high, generator)
-        robot, yaw, ball, red_side, fits = team_starts(
-            drawn[:, :OTHERS], draw_low[:, OTHERS], draw_high[:, OTHERS], lead.repeat_interleave(copies), generator
-        )
+        robot, yaw, ball, red_side, fits = team_starts(drawn, lead.repeat_interleave(copies), generator)
         fits = fits.view(count, copies)
         symmetric_kind = kind == MATCH
         legal = fits.any(dim=1) | symmetric_kind
@@ -372,11 +390,6 @@ class TeamADR:
         stuck_probe = ~legal & (kind == PROBE)
         for index, side in zip(knob[stuck_probe].tolist(), edge[stuck_probe].tolist()):
             self._period_unplaced[index, side] += 1
-        # The other robots' recorded value: the nearest one to the ball.
-        others = torch.ones(count, NUM_ROBOTS, dtype=torch.bool)
-        others[torch.arange(count), lead] = False
-        to_ball = torch.linalg.vector_norm(robot - ball[:, None], dim=-1)
-        values[:, OTHERS] = torch.where(others, to_ball, torch.full_like(to_ball, math.inf)).amin(dim=1)
         # Unplaceable starts and matches take a symmetric random start.
         symmetric = ~legal | symmetric_kind
         kind[stuck_probe] = MATCH
@@ -484,7 +497,7 @@ class TeamADR:
             knobs[parameter.name] = knob
         for tensor in (self._period_results, self._period_successes, self._period_moves, self._period_unplaced):
             tensor.zero_()
-        return {"opponent_generation": self.opponent_generation, "lead_done": self.lead_done, "knobs": knobs}
+        return {"opponent_generation": self.opponent_generation, "lead_stage": self.lead_stage, "knobs": knobs}
 
     def state_dict(self) -> dict[str, Any]:
         return {
@@ -494,7 +507,7 @@ class TeamADR:
             "buffer_successes": self._buffer_successes.tolist(),
             "opponent_generation": self.opponent_generation,
             "eval_opponent": self.eval_opponent,
-            "lead_done": self.lead_done,
+            "lead_stage": self.lead_stage,
             "generator_state": self.generator.get_state(),
         }
 
@@ -506,5 +519,5 @@ class TeamADR:
         self._buffer_successes = torch.tensor(state["buffer_successes"], dtype=torch.long)
         self.opponent_generation = int(state["opponent_generation"])
         self.eval_opponent = int(state["eval_opponent"])
-        self.lead_done = self.lead_index is None or bool(state["lead_done"])
+        self.lead_stage = int(state["lead_stage"])
         self.generator.set_state(state["generator_state"])

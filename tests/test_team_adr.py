@@ -52,9 +52,9 @@ def match_episodes(red: list[bool], blue: list[bool], generation: int = 0, kind:
 
 def widened(adr: TeamADR) -> TeamADR:
     """Ranges part-way open, where every knob matters and most starts fit
-    (the lead gate already open)."""
+    (every lead stage already open)."""
 
-    adr.lead_done = True
+    adr.lead_stage = len(adr.lead_stages)
     for name, low, high in (
         ("ball_goal_distance_m", 0.5, 4.0),
         ("robot_ball_distance_m", 0.45, 2.5),
@@ -102,26 +102,46 @@ class TeamStartTest(unittest.TestCase):
         self.assertGreater(int((advantaged == BLUE).sum()), 250)
         self.assertGreater(float(values[:, PARAMETER_INDEX["ball_goal_distance_m"]].nan_to_num(0.0).max()), 4.0)
 
-    def test_the_lead_knob_opens_first(self) -> None:
+    def test_the_knobs_open_in_stages(self) -> None:
+        robot_ball, ball_goal = PARAMETER_INDEX["robot_ball_distance_m"], PARAMETER_INDEX["ball_goal_distance_m"]
+        facing = PARAMETER_INDEX["facing_error_deg"]
         adr = TeamADR(num_envs=400, num_versus_best_envs=200, seed=11)
         adr.set_range("facing_error_deg", 0.0, 90.0)
+        adr.set_range("ball_goal_distance_m", 0.15, 3.0)
+
+        def draw() -> tuple[torch.Tensor, torch.Tensor]:
+            start = adr(torch.arange(400))
+            probe = start.tags["kind"] == PROBE
+            return start.tags["probe_knob"][probe], start.tags["knob_values"][start.tags["advantaged_team"] >= 0].double()
+
+        def at_start(values: torch.Tensor, index: int) -> bool:
+            return bool(((values[:, index] - PARAMETERS[index].start).abs() < 1e-4).all())
+
+        # Stage 1: the robot's distance from the ball alone; every other knob,
+        # the team knob included, at its start.
         adr.set_range("robot_ball_distance_m", 0.4, 2.0)
-        start = adr(torch.arange(400))
-        probe = start.tags["kind"] == PROBE
-        self.assertTrue(bool((start.tags["probe_knob"][probe] == PARAMETER_INDEX["robot_ball_distance_m"]).all()))
-        # Every other knob, the team knob included, stays at its start.
-        values = start.tags["knob_values"][start.tags["advantaged_team"] >= 0].double()
-        self.assertTrue(bool((values[:, PARAMETER_INDEX["facing_error_deg"]] == 0.0).all()))
-        torch.testing.assert_close(values[:, OTHERS], torch.full((values.shape[0],), 6.0, dtype=torch.float64),
-                                   atol=1e-4, rtol=0)
-        self.assertGreater(float(values[:, PARAMETER_INDEX["robot_ball_distance_m"]].max()), 1.5)
-        # Reaching lead_until opens the gate for good.
+        probed, values = draw()
+        self.assertEqual(set(probed.tolist()), {robot_ball})
+        self.assertTrue(at_start(values, ball_goal) and at_start(values, facing) and at_start(values, OTHERS))
+        self.assertGreater(float(values[:, robot_ball].max()), 1.5)
+        # Stage 2 once it reaches 4 m: the ball's distance from the goal alone,
+        # the robot's distance drawn from its range, the rest still at their starts.
         adr.set_range("robot_ball_distance_m", 0.4, 4.0)
-        start = adr(torch.arange(400))
+        probed, values = draw()
+        self.assertEqual(set(probed.tolist()), {ball_goal})
+        self.assertGreater(float(values[:, robot_ball].max()), 3.0)
+        self.assertGreater(float(values[:, ball_goal].max()), 2.0)
+        self.assertTrue(at_start(values, facing) and at_start(values, OTHERS))
+        self.assertFalse(adr.lead_done)
+        # Once the ball's distance reaches 4 m every knob opens, for good.
+        adr.set_range("ball_goal_distance_m", 0.15, 4.0)
+        probed, values = draw()
         self.assertTrue(adr.lead_done)
-        probe = start.tags["kind"] == PROBE
-        self.assertGreater(len(set(start.tags["probe_knob"][probe].tolist())), 3)
-        self.assertGreater(float(start.tags["knob_values"][:, PARAMETER_INDEX["facing_error_deg"]].nan_to_num(0.0).max()), 10.0)
+        self.assertGreater(len(set(probed.tolist())), 4)
+        self.assertGreater(float(values[:, facing].max()), 10.0)
+        adr.set_range("robot_ball_distance_m", 0.4, 1.0)
+        draw()
+        self.assertTrue(adr.lead_done)
 
     def test_the_start_point_is_the_single_robot_start_with_everyone_else_far(self) -> None:
         start = TeamADR(num_envs=200, num_versus_best_envs=0, seed=4)(torch.arange(200))
@@ -133,7 +153,25 @@ class TeamStartTest(unittest.TestCase):
         distance = torch.linalg.vector_norm(start.robot_xy - start.ball_xy[:, None], dim=-1)
         others = torch.ones(200, 4, dtype=torch.bool)
         others[torch.arange(200), lead] = False
-        torch.testing.assert_close(distance[others], torch.full((600,), 6.0), atol=1e-4, rtol=0)
+        # At least 6 m from the ball (the ball is by the goal, so there is room).
+        self.assertGreater(float((distance[others] >= 6.0 - 1e-4).float().mean()), 0.99)
+
+    def test_the_other_robots_stay_as_far_as_the_field_allows(self) -> None:
+        # The team knob at its start (6 m) with the ball in the middle of the
+        # field: nowhere is 6 m away, so the others take the farthest spots.
+        adr = TeamADR(num_envs=300, num_versus_best_envs=0, seed=12)
+        adr.lead_stage = len(adr.lead_stages)
+        adr.set_range("ball_goal_distance_m", 4.0, 4.2)
+        start = adr(torch.arange(300))
+        rows = start.tags["advantaged_team"] >= 0
+        self.assertGreater(int(rows.sum()), 280)
+        lead = start.tags["lead_robot"][rows]
+        distance = torch.linalg.vector_norm(start.robot_xy[rows] - start.ball_xy[rows, None], dim=-1)
+        others = torch.ones_like(distance, dtype=torch.bool)
+        others[torch.arange(int(rows.sum())), lead] = False
+        self.assertGreater(float(distance[others].mean()), 3.0)
+        torch.testing.assert_close(start.tags["knob_values"][rows, OTHERS].double(),
+                                   torch.full((int(rows.sum()),), 6.0, dtype=torch.float64))
 
     def test_every_start_fits(self) -> None:
         adr = widened(TeamADR(num_envs=400, num_versus_best_envs=200, seed=5))
@@ -163,14 +201,17 @@ class TeamStartTest(unittest.TestCase):
         values = start.tags["knob_values"][rows].double()
         for index, name in enumerate(MEASURED):
             torch.testing.assert_close(measured[name].double(), values[:, index], atol=1e-3, rtol=0, msg=name)
-        # The other robots: nearest one at the recorded value, all inside the range.
+        # The other robots: at least the drawn distance from the ball wherever
+        # the field has room for that (always when it is at most 3 m).
         distance = torch.linalg.vector_norm(start.robot_xy[rows] - start.ball_xy[rows, None], dim=-1).double()
         others = torch.ones_like(distance, dtype=torch.bool)
         others[torch.arange(rows.numel()), lead] = False
         nearest = torch.where(others, distance, torch.full_like(distance, math.inf)).amin(dim=1)
-        torch.testing.assert_close(nearest, values[:, OTHERS], atol=1e-4, rtol=0)
         low, high = adr.ranges()[OTHERS].tolist()
-        self.assertTrue(bool(((distance[others] >= low - 1e-4) & (distance[others] <= high + 1e-4)).all()))
+        self.assertTrue(bool(((values[:, OTHERS] >= low - 1e-4) & (values[:, OTHERS] <= high + 1e-4)).all()))
+        roomy = values[:, OTHERS] <= 3.0
+        self.assertGreater(int(roomy.sum()), 50)
+        self.assertTrue(bool((nearest[roomy] >= values[roomy, OTHERS] - 1e-4).all()))
 
     def test_probes_pin_one_edge(self) -> None:
         adr = widened(TeamADR(num_envs=400, num_versus_best_envs=400, seed=7))
@@ -219,7 +260,7 @@ class TeamADRTest(unittest.TestCase):
         adr = TeamADR(num_envs=8, num_versus_best_envs=4, buffer_size=4, seed=5)
         adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 6))
         other = TeamADR(num_envs=8, num_versus_best_envs=4, buffer_size=4, seed=9)
-        adr.lead_done = True
+        adr.lead_stage = len(adr.lead_stages)
         other.load_state_dict(adr.state_dict())
         self.assertTrue(other.lead_done)
         self.assertTrue(torch.equal(adr.ranges(), other.ranges()))

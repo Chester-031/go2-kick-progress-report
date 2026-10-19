@@ -1,8 +1,13 @@
 """Record 2v2 matches between two checkpoints, without Isaac's renderer.
 
 Red plays ``--red`` and blue ``--blue`` (default: the same weights), both
-with their mean actions, from the symmetric random match starts of
-``team_adr`` (ball and all four robots anywhere on the field).  Saves, for
+with their mean actions.  Starts (``--starts``): ``field``, the symmetric
+random match starts of ``team_adr`` (ball and all four robots anywhere on
+the field), or ``adr``, in-distribution starts drawn from the red
+checkpoint's own ADR ranges as they were when it was saved (one team, at
+random, attacking: the ball and its lead attacker placed by the
+single-robot knobs, the others at least the team knob's distance from the
+ball), the starts its self-play training episodes use.  Saves, for
 the first episode of each of the first ``--episodes`` environment slots
 (an unbiased sample), every link pose of the four robots and the ball pose
 at every 50 Hz tick (positions relative to the environment origin,
@@ -28,6 +33,7 @@ def main() -> None:
     parser.add_argument("--control", choices=("position", "velocity"), default="position")
     parser.add_argument("--red", type=Path, required=True)
     parser.add_argument("--blue", type=Path, help="default: --red")
+    parser.add_argument("--starts", choices=("field", "adr"), default="field")
     parser.add_argument("--red-label", default="red")
     parser.add_argument("--blue-label", default="blue")
     parser.add_argument("--episodes", type=int, default=6, help="episodes kept (<= num envs)")
@@ -51,12 +57,20 @@ def main() -> None:
     from robot_soccer.config import DIRECT_JOINT_TRAINING
     from robot_soccer.runtime import policy_module, runner_config
     from robot_soccer.shaping import PotentialShaping, ShapingWeights
-    from robot_soccer.team_adr import TeamADR
+    from robot_soccer.team_adr import PARAMETERS, RED, TeamADR
     from robot_soccer.team_env import OUTCOMES, TeamSoccerEnv
     from robot_soccer.team_env_cfg import team_soccer_env_cfg
 
-    # Every slot is a versus slot and no episode probes: all match starts.
-    adr = TeamADR(num_envs=args.num_envs, num_versus_best_envs=args.num_envs, probe_share=0.0, seed=args.seed)
+    if args.starts == "field":
+        # Every slot a versus slot and no probes: all match starts.
+        adr = TeamADR(num_envs=args.num_envs, num_versus_best_envs=args.num_envs, probe_share=0.0, seed=args.seed)
+    else:
+        # Every slot a self-play slot on the checkpoint's ranges (set before
+        # the environment draws its first starts).
+        adr = TeamADR(num_envs=args.num_envs, num_versus_best_envs=0, seed=args.seed, lead_stages=())
+        saved_ranges = torch.load(args.red, map_location="cpu", weights_only=True)["adr_state"]["ranges"]
+        for parameter, (low, high) in zip(PARAMETERS, saved_ranges):
+            adr.set_range(parameter.name, low, high)
     scene = ManagerBasedRLEnv(
         cfg=team_soccer_env_cfg(control=args.control, num_envs=args.num_envs, seed=args.seed, device=args.device)
     )
@@ -124,6 +138,15 @@ def main() -> None:
                         saved[f"{key}_{name}"] = np.stack(values).astype(np.float32)
                     outcome = OUTCOMES[int(extras["episodes"]["outcome"][row])]
                     seconds = int(extras["episodes"]["episode_steps"][row]) * env.step_dt
+                    attacking = int(extras["episodes"]["advantaged_team"][row])
+                    knobs = extras["episodes"]["knob_values"][row].tolist()
+                    if attacking >= 0:
+                        start_line = (
+                            f"{'red' if attacking == RED else 'blue'} attacks: ball {knobs[0]:.1f} m from goal, "
+                            f"attacker {knobs[1]:.1f} m from ball, others >= {knobs[5]:.1f} m"
+                        )
+                    else:
+                        start_line = "random start over the whole field"
                     index.append({
                         "key": key,
                         "difficulty": 1.0,
@@ -132,8 +155,9 @@ def main() -> None:
                         "seconds": seconds,
                         "red_goal_side": int(red_sides[slot]),
                         "caption": [
-                            f"2v2 match: red = {args.red_label}, blue = {args.blue_label}",
+                            f"2v2: red = {args.red_label}, blue = {args.blue_label}; "
                             f"red attacks the {'right' if red_sides[slot] > 0 else 'left'} goal",
+                            start_line,
                         ],
                     })
                 for values in trace[slot].values():

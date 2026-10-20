@@ -1,0 +1,210 @@
+"""Optuna worker for the 2v2 training (``robot_soccer.team_train``): tune
+the PPO and KL settings and choose the ADR start design.
+
+Several copies run at once (a Slurm array), sharing one study per control
+through a journal file, exactly as ``tune_optuna.py`` does for the
+single-robot task: each copy asks for a trial, trains it as a fresh Isaac
+Lab process from scratch, reports the score as the run goes so the median
+pruner can stop weak trials, and repeats until the study has ``--trials``
+trials.  Every trial gets the same number of environment steps
+(``--budget-steps``, sized from the pilots so that the score has flattened
+by then), so settings with bigger batches get fewer, larger PPO updates.
+
+Searched (``suggest``): the ADR design (``shared``, arm A: every robot from
+the robot-ball range; ``ball``, arm B: ball-only ADR with robots anywhere),
+the discount gamma (also the shaping discount), GAE lambda, learning rate
+with its adaptive target KL, steps per env per iteration, minibatches,
+epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
+anneal power (0 = constant).  The first trials are the current defaults
+for each design (``BASELINE_TRIALS``).  The control (position or velocity)
+is fixed per study.
+
+Score (``score``): the learner's match score (win 1, draw 0.5, loss 0)
+against the frozen single-robot checkpoint of the control in the evaluation
+slots, per fixed difficulty (0.25, 0.5, 1: the same starts for every design
+and trial) pooled over the last fifth of the run's iterations, then
+averaged over the difficulties.
+
+    python scripts/tune_team.py --storage study/journal.log --study-name go2-team-position \\
+        --control position --opponent frozen/position_it16800.pt --trials 24 \\
+        --budget-steps 500000000 --python ISAAC_PYTHON --out-dir study/trials
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+
+import optuna
+from optuna.storages import JournalStorage
+from optuna.storages.journal import JournalFileBackend
+
+from tune_optuna import MetricsReader, open_study
+
+DIFFICULTIES = ("0.25", "0.5", "1")
+# The defaults of robot_soccer.team_train (Optuna trial 34 of the
+# single-robot study plus the paper's KL weights), one per design.
+_BASELINE = {
+    "one_minus_gamma": 1.0 - 0.9968,
+    "lam": 0.955,
+    "learning_rate": 1.13e-3,
+    "desired_kl": 0.0104,
+    "steps_per_env": 24,
+    "num_mini_batches": 4,
+    "num_learning_epochs": 4,
+    "clip_param": 0.171,
+    "past_kl_coef": 0.1,
+    "magnet_kl_base": 0.05,
+    "magnet_kl_power": 0.3,
+}
+BASELINE_TRIALS = ({"adr_design": "shared", **_BASELINE}, {"adr_design": "ball", **_BASELINE})
+
+
+def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
+    """The trial's design and settings (``team_train`` flag names)."""
+
+    return {
+        "adr_design": trial.suggest_categorical("adr_design", ["shared", "ball"]),
+        # Searched as 1 - gamma on a log scale: 0.99 .. 0.999.
+        "gamma": 1.0 - trial.suggest_float("one_minus_gamma", 1.0e-3, 1.0e-2, log=True),
+        "lam": trial.suggest_float("lam", 0.9, 0.99),
+        "learning_rate": trial.suggest_float("learning_rate", 1.0e-4, 3.0e-3, log=True),
+        "desired_kl": trial.suggest_float("desired_kl", 0.003, 0.03, log=True),
+        "steps_per_env": trial.suggest_categorical("steps_per_env", [16, 24, 32, 48]),
+        "num_mini_batches": trial.suggest_categorical("num_mini_batches", [2, 4, 8]),
+        "num_learning_epochs": trial.suggest_int("num_learning_epochs", 2, 8),
+        "clip_param": trial.suggest_float("clip_param", 0.1, 0.3),
+        "past_kl_coef": trial.suggest_float("past_kl_coef", 0.003, 1.0, log=True),
+        "magnet_kl_base": trial.suggest_float("magnet_kl_base", 0.003, 0.5, log=True),
+        "magnet_kl_power": trial.suggest_float("magnet_kl_power", 0.0, 0.5),
+    }
+
+
+def train_arguments(
+    params: dict[str, Any], *, control: str, opponent: Path, budget_steps: int, num_envs: int, output: Path
+) -> list[str]:
+    """``robot_soccer.team_train`` arguments for one trial: ``budget_steps``
+    environment steps, checkpoints every 500 iterations and at the end."""
+
+    iterations = math.ceil(budget_steps / (num_envs * params["steps_per_env"]))
+    arguments = [
+        "--output-dir", str(output),
+        "--control", control,
+        "--eval-checkpoint", str(opponent),
+        "--num-envs", str(num_envs),
+        "--iterations", str(iterations),
+        "--checkpoint-interval", "500",
+    ]
+    for name, value in params.items():
+        arguments += ["--" + name.replace("_", "-"), str(value)]
+    return arguments
+
+
+def score(records: list[dict[str, Any]], fraction: float = 0.2) -> float:
+    """Mean over the fixed difficulties of the evaluation score pooled over
+    the last ``fraction`` of ``records`` (0 when there are no such episodes)."""
+
+    if not records:
+        return 0.0
+    window = records[-max(1, int(round(fraction * len(records)))):]
+    scores = []
+    for difficulty in DIFFICULTIES:
+        episodes = total = 0.0
+        for record in window:
+            entry = record.get("summary", {}).get("eval", {}).get("by_difficulty", {}).get(difficulty)
+            if entry and entry["episodes"]:
+                episodes += entry["episodes"]
+                total += entry["episodes"] * entry["score"]
+        if episodes:
+            scores.append(total / episodes)
+    return sum(scores) / len(scores) if scores else 0.0
+
+
+def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
+    params = suggest(trial)
+    output = args.out_dir / f"trial_{trial.number:03d}"
+    command = [
+        args.python, "-m", "robot_soccer.team_train", "--headless", "--device", "cuda:0",
+        *train_arguments(params, control=args.control, opponent=args.opponent, budget_steps=args.budget_steps,
+                         num_envs=args.num_envs, output=output),
+    ]
+    trial.set_user_attr("output", str(output))
+    trial.set_user_attr("params", params)
+    print(f"[tune] trial {trial.number}: {json.dumps(params)}", flush=True)
+    environment = dict(os.environ)
+    if "TRAIN_PYTHONPATH" in environment:
+        environment["PYTHONPATH"] = environment["TRAIN_PYTHONPATH"]
+    with (args.out_dir / f"trial_{trial.number:03d}.log").open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(
+            command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=environment
+        )
+        reader = MetricsReader(output / "metrics.jsonl")
+        steps_per_iteration = args.num_envs * params["steps_per_env"]
+        pruned = False
+        while process.poll() is None:
+            time.sleep(args.poll_seconds)
+            records = reader.update()
+            if not records:
+                continue
+            trial.report(score(records), int(records[-1]["iteration"] * steps_per_iteration / 1.0e6))
+            if trial.should_prune():
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=120)
+                pruned = True
+                break
+    records = reader.update()
+    if pruned:
+        print(f"[tune] trial {trial.number} pruned at {score(records):.3f}", flush=True)
+        args.study.tell(trial, state=optuna.trial.TrialState.PRUNED)
+    elif process.returncode != 0 or not records:
+        print(f"[tune] trial {trial.number} failed (exit {process.returncode})", flush=True)
+        args.study.tell(trial, state=optuna.trial.TrialState.FAIL)
+    else:
+        value = score(records)
+        print(f"[tune] trial {trial.number} score {value:.4f}", flush=True)
+        args.study.tell(trial, value)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--storage", type=Path, required=True, help="Optuna journal file shared by the workers")
+    parser.add_argument("--study-name", required=True)
+    parser.add_argument("--control", choices=("position", "velocity"), required=True)
+    parser.add_argument("--opponent", type=Path, required=True, help="frozen single-robot checkpoint of the control")
+    parser.add_argument("--trials", type=int, default=24)
+    parser.add_argument("--budget-steps", type=int, required=True, help="environment steps per trial")
+    parser.add_argument("--num-envs", type=int, default=4096)
+    parser.add_argument("--python", required=True, help="the Isaac Lab python that runs robot_soccer.team_train")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--poll-seconds", type=float, default=120.0)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    worker = int(os.environ.get("SLURM_ARRAY_TASK_ID", "0"))
+    study = open_study(JournalStorage(JournalFileBackend(str(args.storage))), args.study_name, args.seed, worker,
+                       args.budget_steps)
+    args.study = study
+    if worker == 0 and not study.trials:
+        for baseline in BASELINE_TRIALS:
+            study.enqueue_trial(baseline)
+    else:
+        time.sleep(30)
+    while True:
+        started = [t for t in study.get_trials(deepcopy=False) if t.state != optuna.trial.TrialState.WAITING]
+        if len(started) >= args.trials:
+            break
+        run_trial(study.ask(), args)
+    print("[tune] study has enough trials; worker done", flush=True)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

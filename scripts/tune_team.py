@@ -1,5 +1,5 @@
 """Optuna worker for the 2v2 training (``robot_soccer.team_train``): tune
-the PPO and KL settings and choose the ADR start design.
+the PPO and KL settings for the ``shared`` ADR design (arm A).
 
 Several copies run at once (a Slurm array), sharing one study per control
 through a journal file, exactly as ``tune_optuna.py`` does for the
@@ -10,14 +10,20 @@ trials.  Every trial gets the same number of environment steps
 (``--budget-steps``, sized from the pilots so that the score has flattened
 by then), so settings with bigger batches get fewer, larger PPO updates.
 
-Searched (``suggest``): the ADR design (``shared``, arm A: every robot from
-the robot-ball range; ``ball``, arm B: ball-only ADR with robots anywhere),
-the discount gamma (also the shaping discount), GAE lambda, learning rate
+Every trial uses the ``shared`` design (every robot from the robot-ball
+range).  The ``ball`` design (arm B: ball-only ADR, robots anywhere) was a
+searched choice until its pilots showed it never starts learning: about 5%
+of probes and no self-play episodes scored in 4k iterations, and the robots
+learned to stand still (potential shaping repays approaching the ball at
+the end of the episode, so without goals nothing pays for moving).
+
+Searched (``suggest``): the discount gamma (also the shaping discount),
+GAE lambda, learning rate
 with its adaptive target KL, steps per env per iteration, minibatches,
 epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
-anneal power (0 = constant).  The first trials are the current defaults
-for each design (``BASELINE_TRIALS``).  The control (position or velocity)
-is fixed per study.
+anneal power (0 = constant).  The first trial is the current defaults
+(``BASELINE_TRIALS``).  The control (position or velocity) is fixed per
+study.
 
 Score (``score``): the learner's match score (win 1, draw 0.5, loss 0)
 against the frozen single-robot checkpoint of the control in the evaluation
@@ -51,7 +57,7 @@ from tune_optuna import MetricsReader, open_study
 
 DIFFICULTIES = ("0.25", "0.5", "1")
 # The defaults of robot_soccer.team_train (Optuna trial 34 of the
-# single-robot study plus the paper's KL weights), one per design.
+# single-robot study plus the paper's KL weights).
 _BASELINE = {
     "one_minus_gamma": 1.0 - 0.9968,
     "lam": 0.955,
@@ -65,14 +71,14 @@ _BASELINE = {
     "magnet_kl_base": 0.05,
     "magnet_kl_power": 0.3,
 }
-BASELINE_TRIALS = ({"adr_design": "shared", **_BASELINE}, {"adr_design": "ball", **_BASELINE})
+BASELINE_TRIALS = (_BASELINE,)
 
 
 def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
-    """The trial's design and settings (``team_train`` flag names)."""
+    """The trial's settings (``team_train`` flag names)."""
 
     return {
-        "adr_design": trial.suggest_categorical("adr_design", ["shared", "ball"]),
+        "adr_design": "shared",
         # Searched as 1 - gamma on a log scale: 0.99 .. 0.999.
         "gamma": 1.0 - trial.suggest_float("one_minus_gamma", 1.0e-3, 1.0e-2, log=True),
         "lam": trial.suggest_float("lam", 0.9, 0.99),

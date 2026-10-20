@@ -27,25 +27,23 @@ def record(iteration: int, scores: dict[str, tuple[int, float]]) -> dict:
 
 
 class SearchSpaceTest(unittest.TestCase):
-    def test_baselines_are_the_trainer_defaults_for_each_design(self) -> None:
+    def test_the_baseline_is_the_trainer_defaults(self) -> None:
         defaults = team_train._parser().parse_args(["--output-dir", "o"])
-        designs = set()
         for baseline in tune.BASELINE_TRIALS:
             params = tune.suggest(optuna.trial.FixedTrial(baseline))
-            designs.add(params["adr_design"])
+            self.assertEqual(params["adr_design"], defaults.adr_design)
             for name in ("lam", "learning_rate", "desired_kl", "num_learning_epochs", "num_mini_batches",
                          "clip_param", "past_kl_coef", "magnet_kl_base", "magnet_kl_power", "steps_per_env"):
                 self.assertAlmostEqual(params[name], getattr(defaults, name), msg=name)
             self.assertAlmostEqual(params["gamma"], defaults.gamma)
-        self.assertEqual(designs, {"shared", "ball"})
 
     def test_a_trial_becomes_arguments_team_train_accepts(self) -> None:
-        baseline = dict(tune.BASELINE_TRIALS[1], steps_per_env=32)
+        baseline = dict(tune.BASELINE_TRIALS[0], steps_per_env=32)
         params = tune.suggest(optuna.trial.FixedTrial(baseline))
         arguments = tune.train_arguments(params, control="velocity", opponent=Path("frozen.pt"),
                                          budget_steps=500_000_000, num_envs=4096, output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
-        self.assertEqual((parsed.control, parsed.adr_design), ("velocity", "ball"))
+        self.assertEqual((parsed.control, parsed.adr_design), ("velocity", "shared"))
         self.assertEqual(parsed.eval_checkpoint, Path("frozen.pt"))
         # 500M environment steps at 4096 envs x 32 steps per iteration.
         self.assertEqual(parsed.iterations, 3815)

@@ -106,6 +106,26 @@ OTHERS = PARAMETER_INDEX["others_ball_distance_m"]
 # A start is on the field when |x| and |y| are within these (metres).
 ROBOT_FIELD_LIMIT_XY = (3.65, 2.15)
 BALL_FIELD_LIMIT_XY = (3.97, 2.15)
+# How episodes start (``TeamADR(design=...)``): the knobs each design uses,
+# and how it places the robots other than the ball (``team_starts``).
+DESIGNS = {
+    # Every knob; the others at least the team knob's distance from the ball.
+    "staged": (tuple(range(6)), "minimum"),
+    # Arm A: the single-robot knobs; every robot drawn from the robot-ball range.
+    "shared": (tuple(range(5)), "shared"),
+    # Arm B: only the ball's place; all four robots anywhere on the field.
+    "ball": ((0, 4), "uniform"),
+}
+# Arm A: the other robots start at least this far from the ball (four robots
+# 0.8 m apart around a ball need room), and until the robot-ball range
+# reaches LANE_GUARD_UNTIL_M no defender starts nearer the attacked goal than
+# the ball, so that the lead attacker can score from the earliest starts.
+OTHER_FLOOR_M = 1.0
+# ... and their band reaches at least this far, so that three robots fit
+# next to the lead attacker even at the start (robot-ball range a point at
+# 0.45 m, ball 0.25 m from the goal).
+OTHER_BAND_M = 2.0
+LANE_GUARD_UNTIL_M = 2.0
 # Base-to-base distance every pair of robots starts apart (the Go2 is about
 # 0.7 m long), and base-to-ball distance every robot starts clear of the ball.
 ROBOT_SEPARATION_M = 0.8
@@ -153,16 +173,31 @@ def team_starts(
     values: torch.Tensor,
     lead: torch.Tensor,
     generator: torch.Generator,
+    *,
+    placement: str = "minimum",
+    shared_range: torch.Tensor | None = None,
+    lane_guard: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Starts whose ball and lead attacker (robot slot ``lead``, ``[n]``)
-    realize the single-robot knobs (``values[:, :5]``), with every other
-    robot anywhere on the field at least ``values[:, OTHERS]`` from the
-    ball: of ``_OTHER_CANDIDATES`` spots drawn uniformly over the field, the
-    first that is that far and clear of the robots already placed, or, when
-    none is that far (a central ball has nothing 6 m away), the farthest
-    clear one.  Returns robot xy ``[n,4,2]``, yaw ``[n,4]``, ball xy
-    ``[n,2]``, red's goal side ``[n]`` and ``[n]`` whether everything
-    fitted."""
+    """Starts whose ball realizes the single-robot ball knobs of ``values``
+    (``[n,6]`` in PARAMETERS order) for the team of robot slot ``lead``
+    (``[n]``), and whose robots are placed by ``placement``:
+
+    - ``"minimum"``: the lead attacker by the single-robot knobs, every
+      other robot anywhere on the field at least ``values[:, OTHERS]`` from
+      the ball, or as far as the field allows (of ``_OTHER_CANDIDATES``
+      spots drawn uniformly over the field, the first that far and clear of
+      the robots already placed, else the farthest clear one);
+    - ``"shared"``: the lead attacker by the single-robot knobs, every other
+      robot at a distance from the ball drawn from ``shared_range`` (``[n,2]``,
+      the robot-ball knob's range), widened to at least
+      ``[OTHER_FLOOR_M, OTHER_BAND_M]``, around the ball at random; with
+      ``lane_guard`` no defender stands nearer the attacked goal than the
+      ball;
+    - ``"uniform"``: all four robots anywhere on the field, clear of the
+      ball and of each other (``lead`` only says which team attacks).
+
+    Returns robot xy ``[n,4,2]``, yaw ``[n,4]``, ball xy ``[n,2]``, red's
+    goal side ``[n]`` and ``[n]`` whether everything fitted."""
 
     count = values.shape[0]
     single, legal = reset_geometry(values[:, :OTHERS], generator)
@@ -170,28 +205,50 @@ def team_starts(
     ball = single.ball_xy.double()
     robot = torch.zeros(count, NUM_ROBOTS, 2, dtype=torch.float64)
     yaw = _uniform((count, NUM_ROBOTS), -math.pi, math.pi, generator)
-    robot[rows, lead] = single.robot_xy.double()
-    yaw[rows, lead] = single.robot_yaw.double()
     placed = torch.zeros(count, NUM_ROBOTS, dtype=torch.bool)
-    placed[rows, lead] = True
-    minimum = values[:, OTHERS].double()
+    if placement == "uniform":
+        # Only the ball has to fit; the single-robot robot placement is unused.
+        legal = (ball[:, 0].abs() <= BALL_FIELD_LIMIT_XY[0]) & (ball[:, 1].abs() <= BALL_FIELD_LIMIT_XY[1])
+    else:
+        robot[rows, lead] = single.robot_xy.double()
+        yaw[rows, lead] = single.robot_yaw.double()
+        placed[rows, lead] = True
+    lead_team = torch.tensor(ROBOT_TEAM)[lead]
+    attack_side = single.goal_side.double()
     limit = torch.tensor(ROBOT_FIELD_LIMIT_XY, dtype=torch.float64)
     for slot in range(NUM_ROBOTS):
-        candidate = _uniform((count, _OTHER_CANDIDATES, 2), -limit, limit, generator)
+        shape = (count, _OTHER_CANDIDATES)
+        if placement == "shared":
+            assert shared_range is not None
+            low = shared_range[:, 0].clamp(min=OTHER_FLOOR_M)
+            high = shared_range[:, 1].clamp(min=OTHER_BAND_M)
+            radius = _uniform(shape, low[:, None], high[:, None], generator)
+            around = _uniform(shape, -math.pi, math.pi, generator)
+            candidate = ball[:, None] + radius[..., None] * torch.stack((torch.cos(around), torch.sin(around)), dim=-1)
+            on_field = (candidate[..., 0].abs() <= limit[0]) & (candidate[..., 1].abs() <= limit[1])
+        else:
+            candidate = _uniform((count, _OTHER_CANDIDATES, 2), -limit, limit, generator)
+            on_field = torch.ones(shape, dtype=torch.bool)
         to_ball = torch.linalg.vector_norm(candidate - ball[:, None], dim=-1)
         gap = torch.linalg.vector_norm(robot[:, None] - candidate[:, :, None], dim=-1)
         gap = torch.where(placed[:, None], gap, torch.full_like(gap, math.inf))
-        clear = (gap.amin(dim=2) >= ROBOT_SEPARATION_M) & (to_ball >= ROBOT_BALL_CLEARANCE_M)
-        far_enough = clear & (to_ball >= minimum[:, None])
-        # The first spot far enough, else the farthest clear one.
-        farthest = torch.where(clear, to_ball, torch.full_like(to_ball, -1.0)).argmax(dim=1)
-        choice = torch.where(far_enough.any(dim=1), far_enough.to(torch.uint8).argmax(dim=1), farthest)
+        clear = on_field & (gap.amin(dim=2) >= ROBOT_SEPARATION_M) & (to_ball >= ROBOT_BALL_CLEARANCE_M)
+        if placement == "minimum":
+            far_enough = clear & (to_ball >= values[:, OTHERS, None].double())
+            farthest = torch.where(clear, to_ball, torch.full_like(to_ball, -1.0)).argmax(dim=1)
+            choice = torch.where(far_enough.any(dim=1), far_enough.to(torch.uint8).argmax(dim=1), farthest)
+        else:
+            if lane_guard:
+                defender = ROBOT_TEAM[slot] != lead_team
+                ahead = (candidate[..., 0] - ball[:, None, 0]) * attack_side[:, None] > 0
+                clear &= ~(defender[:, None] & ahead)
+            choice = clear.to(torch.uint8).argmax(dim=1)
         free = ~placed[:, slot]
         found = clear.any(dim=1) & free
         robot[found, slot] = candidate[found, choice[found]]
         placed[found, slot] = True
         legal &= found | ~free
-    lead_red = torch.tensor(ROBOT_TEAM)[lead] == RED
+    lead_red = lead_team == RED
     red_side = torch.where(lead_red, single.goal_side, -single.goal_side)
     return robot, yaw, ball, red_side, legal & start_is_legal(robot, ball)
 
@@ -243,6 +300,7 @@ class TeamADR:
         seed: int = 0,
         lead_stages: Sequence[tuple[str, float]] = (("robot_ball_distance_m", 4.0), ("ball_goal_distance_m", 4.0)),
         eval_difficulties: Sequence[float] = (0.25, 0.5, 1.0),
+        design: str = "shared",
     ) -> None:
         if min(num_versus_best_envs, num_eval_envs) < 0 or num_versus_best_envs + num_eval_envs > num_envs:
             raise ValueError("versus-best and evaluation slots must fit in num_envs")
@@ -252,6 +310,13 @@ class TeamADR:
             raise ValueError("need 0 <= low_threshold < high_threshold <= 1")
         if buffer_size < 1:
             raise ValueError("buffer_size must be positive")
+        if design not in DESIGNS:
+            raise ValueError(f"design must be one of {tuple(DESIGNS)}")
+        self.design = design
+        self.active_knobs, self.placement = DESIGNS[design]
+        if design == "ball":
+            # Two knobs, both about the ball: no stages.
+            lead_stages = ()
         if any(name not in PARAMETER_INDEX for name, _ in lead_stages):
             raise ValueError(f"unknown knob in lead stages {lead_stages}")
         if not eval_difficulties or any(not 0.0 <= value <= 1.0 for value in eval_difficulties):
@@ -350,13 +415,18 @@ class TeamADR:
 
         low = self._ranges[:, 0].expand(count, -1).clone()
         high = self._ranges[:, 1].expand(count, -1).clone()
-        knob = torch.randint(0, len(PARAMETERS), (count,), generator=generator)
+        active = torch.tensor(self.active_knobs)
+        knob = active[torch.randint(0, len(active), (count,), generator=generator)]
         edge = torch.randint(0, 2, (count,), generator=generator)
+        starts = torch.tensor([p.start for p in PARAMETERS], dtype=torch.float64)
+        unused = torch.ones(len(PARAMETERS), dtype=torch.bool)
+        unused[active] = False
+        low[:, unused] = starts[unused]
+        high[:, unused] = starts[unused]
         if not self.lead_done:
             # Only the stage's knob is probed; knobs of earlier stages keep
             # their ranges and every other knob stays at its start.
             knob[:] = self.lead_stages[self.lead_stage][0]
-            starts = torch.tensor([p.start for p in PARAMETERS], dtype=torch.float64)
             held = torch.ones(len(PARAMETERS), dtype=torch.bool)
             for index, _ in self.lead_stages[: self.lead_stage + 1]:
                 held[index] = False
@@ -378,15 +448,40 @@ class TeamADR:
 
         # Every row draws _START_CANDIDATES whole starts at once (each with
         # its own values, the pinned one kept) and keeps the first that fits.
+        # Evaluation rows use the reference placement whatever the design,
+        # so that every design is scored on the same starts.
         copies = _START_CANDIDATES
         draw_low, draw_high = low.repeat_interleave(copies, 0), high.repeat_interleave(copies, 0)
         drawn = _uniform((count * copies, len(PARAMETERS)), draw_low, draw_high, generator)
-        robot, yaw, ball, red_side, fits = team_starts(drawn, lead.repeat_interleave(copies), generator)
-        fits = fits.view(count, copies)
+        values = torch.zeros(count, len(PARAMETERS), dtype=torch.float64)
+        robot = torch.zeros(count, NUM_ROBOTS, 2, dtype=torch.float64)
+        yaw = torch.zeros(count, NUM_ROBOTS, dtype=torch.float64)
+        ball = torch.zeros(count, 2, dtype=torch.float64)
+        red_side = torch.ones(count, dtype=torch.long)
+        fits = torch.zeros(count, dtype=torch.bool)
+        robot_ball = PARAMETER_INDEX["robot_ball_distance_m"]
+        for rows_mask, placement in ((kind == EVAL, "minimum"), (kind != EVAL, self.placement)):
+            rows = torch.nonzero(rows_mask).flatten()
+            if rows.numel() == 0:
+                continue
+            copied = (rows[:, None] * copies + torch.arange(copies)[None, :]).flatten()
+            placed = team_starts(
+                drawn[copied],
+                lead[rows].repeat_interleave(copies),
+                generator,
+                placement=placement,
+                shared_range=torch.stack((draw_low[copied, robot_ball], draw_high[copied, robot_ball]), dim=1),
+                lane_guard=bool(self._ranges[robot_ball, UPPER] < LANE_GUARD_UNTIL_M),
+            )
+            row_fits = placed[4].view(-1, copies)
+            pick = (torch.arange(rows.numel()) * copies + row_fits.to(torch.uint8).argmax(dim=1))
+            values[rows] = drawn[copied][pick]
+            robot[rows], yaw[rows], ball[rows], red_side[rows] = (part[pick] for part in placed[:4])
+            fits[rows] = row_fits.any(dim=1)
+        # Knobs the design does not use have no value (evaluation starts use them all).
+        values[(kind != EVAL)[:, None] & unused[None, :]] = float("nan")
         symmetric_kind = kind == MATCH
-        legal = fits.any(dim=1) | symmetric_kind
-        chosen = torch.arange(count) * copies + fits.to(torch.uint8).argmax(dim=1)
-        values, robot, yaw, ball, red_side = drawn[chosen], robot[chosen], yaw[chosen], ball[chosen], red_side[chosen]
+        legal = fits | symmetric_kind
         stuck_probe = ~legal & (kind == PROBE)
         for index, side in zip(knob[stuck_probe].tolist(), edge[stuck_probe].tolist()):
             self._period_unplaced[index, side] += 1
@@ -497,11 +592,17 @@ class TeamADR:
             knobs[parameter.name] = knob
         for tensor in (self._period_results, self._period_successes, self._period_moves, self._period_unplaced):
             tensor.zero_()
-        return {"opponent_generation": self.opponent_generation, "lead_stage": self.lead_stage, "knobs": knobs}
+        return {
+            "design": self.design,
+            "opponent_generation": self.opponent_generation,
+            "lead_stage": self.lead_stage,
+            "knobs": knobs,
+        }
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "parameter_names": [parameter.name for parameter in PARAMETERS],
+            "design": self.design,
             "ranges": self._ranges.tolist(),
             "buffer_count": self._buffer_count.tolist(),
             "buffer_successes": self._buffer_successes.tolist(),
@@ -514,6 +615,8 @@ class TeamADR:
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         if list(state["parameter_names"]) != [parameter.name for parameter in PARAMETERS]:
             raise ValueError("checkpoint ADR knobs differ from PARAMETERS")
+        if state.get("design", "staged") != self.design:
+            raise ValueError(f"checkpoint ADR design {state.get('design', 'staged')} differs from {self.design}")
         self._ranges = torch.tensor(state["ranges"], dtype=torch.float64)
         self._buffer_count = torch.tensor(state["buffer_count"], dtype=torch.long)
         self._buffer_successes = torch.tensor(state["buffer_successes"], dtype=torch.long)

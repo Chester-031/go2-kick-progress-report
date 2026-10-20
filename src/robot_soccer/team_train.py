@@ -93,6 +93,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--magnet-kl-base", type=float, default=0.05, help="magnet weight = base / iteration^power")
     parser.add_argument("--magnet-kl-power", type=float, default=0.3)
     parser.add_argument("--magnet-std", type=float, default=1.0, help="std of the N(0, std) magnet")
+    parser.add_argument(
+        "--adr-design",
+        choices=("staged", "shared", "ball"),
+        default="shared",
+        help="how episodes start (team_adr.DESIGNS): staged knobs with a team distance knob, every robot from the "
+        "robot-ball range (arm A), or ball-only ADR with robots anywhere (arm B)",
+    )
     parser.add_argument("--adr-buffer-size", type=int, default=64)
     parser.add_argument("--adr-low-threshold", type=float, default=0.2)
     parser.add_argument("--adr-high-threshold", type=float, default=0.4)
@@ -223,6 +230,7 @@ def run(args: argparse.Namespace) -> int:
         num_envs=num_envs,
         num_versus_best_envs=versus,
         num_eval_envs=eval_envs,
+        design=args.adr_design,
         probe_share=args.adr_probe_share,
         buffer_size=args.adr_buffer_size,
         low_threshold=args.adr_low_threshold,
@@ -353,6 +361,7 @@ def run(args: argparse.Namespace) -> int:
             "versus_best_envs": versus,
             "eval_envs": eval_envs,
             "control": args.control,
+            "adr_design": args.adr_design,
             "eval_reference": (
                 f"learner {args.eval_lag_iterations} iterations earlier"
                 if frozen is None

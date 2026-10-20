@@ -12,7 +12,13 @@ episode of every slot, so quick outcomes are not over-counted):
   chosen at random;
 - ``d0.25``, ``d0.5``, ``d1``: the fixed evaluation difficulties of
   ``team_adr.TeamADR.difficulty_ranges``, attacking team at random;
-- ``field``: symmetric random starts over the whole field (the matches).
+- ``field``: symmetric random starts over the whole field (the matches);
+- ``solo0.25``, ``solo0.5``, ``solo1``: scoring skill alone: the fixed
+  difficulty's single-robot starts with the other three robots as far
+  from the ball as the field allows and standing still (zero action); red's
+  checkpoint plays the lead attacker, whichever team it is on, and the score
+  is that team's goal rate.  Run it with a single-robot checkpoint as
+  ``--red`` too, to compare scoring alone across training setups.
 
 Prints, per condition, red's win / draw / loss and score (win 1, draw 0.5),
 overall and split by the attacking team, and writes them as JSON.
@@ -48,14 +54,14 @@ def main() -> None:
 
     from robot_soccer.config import POLICY_OBSERVATION_DIM
     from robot_soccer.shaping import PotentialShaping, ShapingWeights
-    from robot_soccer.team_adr import PARAMETERS, RED, TeamADR
+    from robot_soccer.team_adr import OTHERS, PARAMETERS, RED, TeamADR
     from robot_soccer.team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TeamSoccerEnv
     from robot_soccer.team_env_cfg import team_soccer_env_cfg
     from robot_soccer.team_train import frozen_actor
 
     count = args.episodes
     # Reconfigured per condition below; one environment serves them all.
-    adr = TeamADR(num_envs=count, num_versus_best_envs=0, seed=args.seed, lead_stages=())
+    adr = TeamADR(num_envs=count, num_versus_best_envs=0, seed=args.seed, lead_stages=(), design="staged")
     scene = ManagerBasedRLEnv(
         cfg=team_soccer_env_cfg(control=args.control, num_envs=count, seed=args.seed, device=args.device)
     )
@@ -84,21 +90,42 @@ def main() -> None:
             adr.eval_difficulties = (float(condition[1:]),)
         elif condition == "field":
             adr.first_versus_best_env, adr.first_eval_env, adr.probe_share = 0, count, 0.0
+        elif condition.startswith("solo"):
+            # Self-play rows on the difficulty's ranges, the others pushed away.
+            adr.first_versus_best_env = adr.first_eval_env = count
+            for parameter, (low, high) in zip(PARAMETERS, TeamADR.difficulty_ranges(float(condition[4:])).tolist()):
+                adr.set_range(parameter.name, low, high)
+            adr.set_range(PARAMETERS[OTHERS].name, 8.0, 8.0)
         else:
             raise SystemExit(f"unknown condition {condition}")
         env._reset_idx(torch.arange(count, device=env.device))
         observation = env._observe()
         attacking = env.reset_tags["advantaged_team"].clone().cpu()
+        lead = env.reset_tags["lead_robot"].clone()
+        solo = condition.startswith("solo")
         outcome: dict[int, tuple[bool, bool]] = {}
         with torch.inference_mode():
             while len(outcome) < count:
-                red_action = act(red, red_inputs, observation[:, :2])
-                action = torch.cat((red_action, act(blue, blue_inputs, observation[:, 2:])), dim=1)
+                if solo:
+                    # Red's policy on the lead attacker only; everyone else stands.
+                    all_robots = torch.cat(
+                        (act(red, red_inputs, observation[:, :2]), act(red, red_inputs, observation[:, 2:])), dim=1
+                    )
+                    action = torch.zeros_like(all_robots)
+                    slots = torch.arange(count, device=action.device)
+                    action[slots, lead] = all_robots[slots, lead]
+                else:
+                    red_action = act(red, red_inputs, observation[:, :2])
+                    action = torch.cat((red_action, act(blue, blue_inputs, observation[:, 2:])), dim=1)
                 observation, _, done, extras = env.step(action)
                 episodes = extras["episodes"]
                 for row, slot in enumerate(torch.nonzero(done).flatten().tolist()):
                     if slot not in outcome:
-                        outcome[slot] = (bool(episodes["red_goal"][row]), bool(episodes["blue_goal"][row]))
+                        red_goal, blue_goal = bool(episodes["red_goal"][row]), bool(episodes["blue_goal"][row])
+                        if solo and int(attacking[slot]) != RED:
+                            # Report the attacking team as "red" (win = it scored).
+                            red_goal, blue_goal = blue_goal, red_goal
+                        outcome[slot] = (red_goal, blue_goal)
         summary: dict[str, dict] = {}
         for label, keep in (("all", lambda slot: True), ("red_attacks", lambda slot: int(attacking[slot]) == RED),
                             ("blue_attacks", lambda slot: int(attacking[slot]) == 1 - RED)):

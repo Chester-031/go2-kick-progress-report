@@ -12,12 +12,17 @@ entropy bonus (the magnet term plays its part).  The Puffer football
 trainer had the same two terms (commit 4e61c4a).
 
 The Go2 policy is a diagonal Gaussian over 12 joint targets, which has no
-uniform distribution to be pulled toward; the magnet here is the Gaussian
-the policy starts from (mean 0, the standing pose, and std
-``magnet_std``, RSL-RL's initial noise std 1), the continuous analogue of
-"act at random".  Both KLs are closed-form for Gaussians, and the batch
-already holds ``pi_data``'s mean and std (RSL-RL stores them for its
-adaptive learning rate), so no extra network runs.
+uniform distribution to be pulled toward.  The magnet here is the policy's
+own mean with wide noise, N(mean, ``magnet_std``) (RSL-RL's initial noise
+std 1), so the term only pulls the action noise wider: an annealed entropy
+bonus, which is what KL to uniform is for a discrete policy (log n minus
+the entropy).  An earlier version used N(0, ``magnet_std``), which also
+pulled every mean action toward 0, the standing pose (zero position
+offset, or zero joint velocity): wherever the reward signal was weak the
+2v2 robots learned to stand still (arm-A pilots: after a failed opening,
+every robot moved 0.3-0.5 m in 20 s).  Both KLs are closed-form for
+Gaussians, and the batch already holds ``pi_data``'s mean and std (RSL-RL
+stores them for its adaptive learning rate), so no extra network runs.
 
 ``RegularizedPPO.update`` is RSL-RL 3.1's ``PPO.update`` for what this
 project uses (feed-forward policy, one GPU, no RND, no symmetry) plus the
@@ -41,6 +46,14 @@ def gaussian_kl(mean: torch.Tensor, std: torch.Tensor, other_mean: torch.Tensor,
     )
 
 
+def magnet_kl(mean: torch.Tensor, std: torch.Tensor, magnet_std: float) -> torch.Tensor:
+    """``[n]`` KL(N(mean, std) || N(mean, magnet_std)): the magnet sits on
+    the policy's own mean, so only the noise is pulled (toward
+    ``magnet_std``); the mean gets no gradient."""
+
+    return gaussian_kl(mean.detach(), std, mean.detach(), torch.full_like(std, magnet_std))
+
+
 def magnet_coefficient(iteration: int, base: float, power: float) -> float:
     """Ataraxos' annealed magnet weight ``base / iteration ** power``."""
 
@@ -49,8 +62,8 @@ def magnet_coefficient(iteration: int, base: float, power: float) -> float:
 
 class RegularizedPPO(PPO):
     """RSL-RL PPO plus ``past_kl_coef`` KL(pi || pi_data) and
-    ``magnet_coef`` KL(pi || N(0, magnet_std)).  Turn a constructed PPO
-    into one with ``RegularizedPPO.adopt``."""
+    ``magnet_coef`` KL(pi || N(mean, magnet_std)) (``magnet_kl``).  Turn a
+    constructed PPO into one with ``RegularizedPPO.adopt``."""
 
     past_kl_coef: float
     magnet_coef: float
@@ -119,15 +132,13 @@ class RegularizedPPO(PPO):
             else:
                 value_loss = (returns_batch - value_batch).pow(2).mean()
             past_kl = gaussian_kl(mu_batch, sigma_batch, old_mu_batch, old_sigma_batch).mean()
-            magnet_kl = gaussian_kl(
-                mu_batch, sigma_batch, torch.zeros_like(mu_batch), torch.full_like(sigma_batch, self.magnet_std)
-            ).mean()
+            noise_kl = magnet_kl(mu_batch, sigma_batch, self.magnet_std).mean()
             loss = (
                 surrogate_loss
                 + self.value_loss_coef * value_loss
                 - self.entropy_coef * entropy_batch.mean()
                 + self.past_kl_coef * past_kl
-                + self.magnet_coef * magnet_kl
+                + self.magnet_coef * noise_kl
             )
 
             self.optimizer.zero_grad()
@@ -138,7 +149,7 @@ class RegularizedPPO(PPO):
             totals["surrogate"] += surrogate_loss.item()
             totals["entropy"] += entropy_batch.mean().item()
             totals["past_kl"] += past_kl.item()
-            totals["magnet_kl"] += magnet_kl.item()
+            totals["magnet_kl"] += noise_kl.item()
 
         self.storage.clear()
         updates = self.num_learning_epochs * self.num_mini_batches

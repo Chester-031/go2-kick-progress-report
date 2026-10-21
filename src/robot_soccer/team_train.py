@@ -32,7 +32,7 @@ PPO iteration collects ``--steps-per-env`` steps in every environment,
 feeding finished episodes to ADR and the match records as they finish,
 then runs one PPO update (``regularized_ppo``: RSL-RL 3.1 PPO plus
 Ataraxos' two reverse-KL penalties, toward the data-collection policy and
-toward an annealed random-policy magnet).  The other PPO defaults are the
+toward an annealed magnet that widens the action noise).  The other PPO defaults are the
 Optuna trial-34 settings of the single-robot position policy, without its
 entropy bonus (the magnet term replaces it).
 
@@ -92,7 +92,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--past-kl-coef", type=float, default=0.1, help="weight of KL(pi || data policy)")
     parser.add_argument("--magnet-kl-base", type=float, default=0.05, help="magnet weight = base / iteration^power")
     parser.add_argument("--magnet-kl-power", type=float, default=0.3)
-    parser.add_argument("--magnet-std", type=float, default=1.0, help="std of the N(0, std) magnet")
+    parser.add_argument("--magnet-std", type=float, default=1.0, help="std of the N(mean, std) magnet")
     parser.add_argument(
         "--adr-design",
         choices=("staged", "shared", "ball"),

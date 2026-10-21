@@ -7,7 +7,7 @@ import unittest
 import torch
 from torch.distributions import Normal, kl_divergence
 
-from robot_soccer.regularized_ppo import gaussian_kl, magnet_coefficient
+from robot_soccer.regularized_ppo import gaussian_kl, magnet_coefficient, magnet_kl
 
 
 class GaussianKLTest(unittest.TestCase):
@@ -26,6 +26,22 @@ class GaussianKLTest(unittest.TestCase):
         narrow = gaussian_kl(mean, 0.15 * std, mean, std)
         wide = gaussian_kl(mean, 0.5 * std, mean, std)
         self.assertTrue(bool((narrow > wide).all() and (wide > 0).all()))
+
+    def test_the_magnet_only_widens_the_noise(self) -> None:
+        """The magnet is the policy's own mean with wide noise: it keeps
+        exploration alive without pulling the mean action toward 0 (the
+        standing pose), which froze the 2v2 robots in place."""
+
+        std = torch.full((4, 12), 0.3, requires_grad=True)
+        mean = torch.randn(4, 12, requires_grad=True)
+        value = magnet_kl(mean, std, 1.0)
+        torch.testing.assert_close(value, gaussian_kl(mean.detach(), std.detach(), mean.detach(), torch.ones(4, 12)))
+        value.sum().backward()
+        self.assertTrue(mean.grad is None or bool((mean.grad == 0).all()))
+        # Narrower noise is farther from the magnet: the gradient widens it.
+        self.assertTrue(bool((std.grad < 0).all()))
+        far = magnet_kl(mean.detach() + 10.0, std.detach(), 1.0)
+        torch.testing.assert_close(far, value.detach())
 
     def test_magnet_weight_anneals_as_in_ataraxos(self) -> None:
         self.assertAlmostEqual(magnet_coefficient(1, 0.05, 0.3), 0.05)

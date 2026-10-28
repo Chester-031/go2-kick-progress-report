@@ -8,7 +8,10 @@ of slot (``team_adr``):
 
 - self-play (the first ``num_envs - num_versus_best_envs - num_eval_envs``):
   the learning policy plays all four robots from ADR starts, and every
-  robot's transitions train it;
+  robot's transitions train it.  With ``--defense-share`` that share of
+  them, once every attack stage has opened, are defense episodes: the
+  defenders start near the goal in the shot's path (``team_adr``), so
+  they can stop the goal and the attacker has to beat them;
 - versus-best (the next ``num_versus_best_envs``): the learning policy
   plays red and a frozen copy of the best policy plays blue, in ADR probes
   and matches.  When the learner wins enough matches
@@ -100,6 +103,13 @@ def _parser() -> argparse.ArgumentParser:
         help="how episodes start (team_adr.DESIGNS): staged knobs with a team distance knob, every robot from the "
         "robot-ball range (arm A), or ball-only ADR with robots anywhere (arm B)",
     )
+    parser.add_argument(
+        "--defense-share",
+        type=float,
+        default=0.0,
+        help="share of self-play episodes that are defense episodes (defenders start near goal in the shot's path, "
+        "team_adr) once every attack stage has opened; 0 = none",
+    )
     parser.add_argument("--adr-buffer-size", type=int, default=64)
     parser.add_argument("--adr-low-threshold", type=float, default=0.2)
     parser.add_argument("--adr-high-threshold", type=float, default=0.4)
@@ -146,7 +156,23 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
 
     import torch
 
-    from .team_adr import EVAL, KINDS, PROBE, RED, SELFPLAY
+    from .team_adr import DEFENSE, EVAL, KINDS, PROBE, RED, SELFPLAY
+
+    def speed_by_role(rows: torch.Tensor) -> dict[str, float]:
+        """Mean base speed of the lead attacker, its teammate and the two
+        defenders over episodes ``rows`` (all with a lead attacker): which
+        robots idle."""
+
+        seconds = episodes["episode_steps"][rows].float().clamp(min=1.0)[:, None] * step_dt
+        speed = episodes["travel_m"][rows] / seconds
+        lead = episodes["lead_robot"][rows]
+        index = torch.arange(int(rows.numel()))
+        defenders = 2 * (1 - lead // 2)
+        return {
+            "lead": float(speed[index, lead].mean()),
+            "teammate": float(speed[index, lead ^ 1].mean()),
+            "defenders": float(((speed[index, defenders] + speed[index, defenders + 1]) / 2).mean()),
+        }
 
     if not episodes:
         return {"episodes": 0}
@@ -164,16 +190,34 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
         part["falls_per_robot"] = float(episodes["falls"][rows].float().mean())
         part["touched_per_robot"] = float(episodes["touched"][rows].float().mean())
         part["shaping_return"] = float(episodes["shaping_return"][rows].mean())
+        # Mean base speed of each robot over the episode; statue robots
+        # (off-ball robots idling) pull the slowest robot's toward 0.
+        seconds = episodes["episode_steps"][rows].float().clamp(min=1.0)[:, None] * step_dt
+        speed = episodes["travel_m"][rows] / seconds
+        part["speed_per_robot"] = float(speed.mean())
+        part["slowest_robot_speed"] = float(speed.amin(dim=1).mean())
         if index == SELFPLAY:
+            # Attack episodes (an ADR start) and defense episodes (the same,
+            # with the defenders near goal) are reported apart.
             advantaged = episodes["advantaged_team"][rows]
+            defense = episodes["defense"][rows]
             scored = torch.where(advantaged == RED, episodes["red_goal"][rows], episodes["blue_goal"][rows])
             conceded = torch.where(advantaged == RED, episodes["blue_goal"][rows], episodes["red_goal"][rows])
-            knob = advantaged >= 0
+            part["defense_share"] = float(defense.float().mean())
+            knob = (advantaged >= 0) & ~defense
             if bool(knob.any()):
                 part["advantaged_goal"] = float(scored[knob].float().mean())
                 part["advantaged_conceded"] = float(conceded[knob].float().mean())
+                part["speed_by_role"] = speed_by_role(torch.nonzero(rows).flatten()[knob])
+            if bool(defense.any()):
+                part["defense_conceded"] = float(scored[defense].float().mean())
+                part["defense_speed_by_role"] = speed_by_role(torch.nonzero(rows).flatten()[defense])
         if index == PROBE:
-            part["success"] = part["red_goal"]
+            on_defense = episodes["probe_knob"][rows] == DEFENSE
+            if bool((~on_defense).any()):
+                part["success"] = float(episodes["red_goal"][rows][~on_defense].float().mean())
+            if bool(on_defense.any()):
+                part["defense_success"] = float((~episodes["blue_goal"][rows][on_defense]).float().mean())
         if index == EVAL:
             score = 0.5 + 0.5 * episodes["red_goal"][rows].float() - 0.5 * episodes["blue_goal"][rows].float()
             difficulty = episodes["eval_difficulty"][rows]
@@ -231,6 +275,7 @@ def run(args: argparse.Namespace) -> int:
         num_versus_best_envs=versus,
         num_eval_envs=eval_envs,
         design=args.adr_design,
+        defense_share=args.defense_share,
         probe_share=args.adr_probe_share,
         buffer_size=args.adr_buffer_size,
         low_threshold=args.adr_low_threshold,
@@ -362,6 +407,7 @@ def run(args: argparse.Namespace) -> int:
             "eval_envs": eval_envs,
             "control": args.control,
             "adr_design": args.adr_design,
+            "defense_share": args.defense_share,
             "eval_reference": (
                 f"learner {args.eval_lag_iterations} iterations earlier"
                 if frozen is None
@@ -448,7 +494,7 @@ def run(args: argparse.Namespace) -> int:
             episodes_all = (
                 {name: torch.cat([batch[name] for batch in batches]) for name in batches[0]} if batches else {}
             )
-            record = {
+            record: dict[str, Any] = {
                 "iteration": iteration,
                 "summary": summarize(episodes_all, env.step_dt),
                 "adr": adr.take_period_metrics(),
@@ -486,6 +532,8 @@ def run(args: argparse.Namespace) -> int:
                 f"iteration={iteration} episodes={summary['episodes']} "
                 f"selfplay_goal={summary.get('selfplay', {}).get('advantaged_goal', float('nan')):.3f} "
                 f"probe_success={summary.get('probe', {}).get('success', float('nan')):.3f} "
+                f"slowest_speed={summary.get('selfplay', {}).get('slowest_robot_speed', float('nan')):.2f} "
+                f"defense_success={summary.get('probe', {}).get('defense_success', float('nan')):.3f} "
                 f"eval={score(record['eval']['window_score'])} "
                 f"generation={gate.generation} best_window={score(record['gate']['window_score'])} "
                 f"std={record['action_std']:.3f} {ranges} "

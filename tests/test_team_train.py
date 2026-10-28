@@ -49,6 +49,86 @@ class GaussianKLTest(unittest.TestCase):
         self.assertAlmostEqual(magnet_coefficient(0, 0.05, 0.3), 0.05)
 
 
+
+class SummaryTest(unittest.TestCase):
+    def test_reports_how_fast_the_slowest_robot_moves(self) -> None:
+        from robot_soccer.team_adr import SELFPLAY
+        from robot_soccer.team_train import summarize
+
+        episodes = {
+            "kind": torch.tensor([SELFPLAY, SELFPLAY]),
+            "advantaged_team": torch.tensor([-1, -1]),
+            "red_goal": torch.tensor([True, False]),
+            "blue_goal": torch.tensor([False, False]),
+            "boundary": torch.tensor([False, False]),
+            "timeout": torch.tensor([False, True]),
+            "episode_steps": torch.tensor([50, 100]),
+            "falls": torch.zeros(2, 4, dtype=torch.long),
+            "touched": torch.zeros(2, 4, dtype=torch.bool),
+            "shaping_return": torch.zeros(2, 4),
+            # 1 s and 2 s possessions: robot speeds 2, 1, 0, 1 and 1, 1, 1, 0.5 m/s.
+            "travel_m": torch.tensor([[2.0, 1.0, 0.0, 1.0], [2.0, 2.0, 2.0, 1.0]]),
+            "lead_robot": torch.tensor([-1, -1]),
+            "defense": torch.tensor([False, False]),
+        }
+
+        part = summarize(episodes, step_dt=0.02)["selfplay"]
+
+        self.assertAlmostEqual(part["speed_per_robot"], 0.9375)
+        self.assertAlmostEqual(part["slowest_robot_speed"], 0.25)
+
+    def test_splits_defense_episodes_and_speeds_by_role(self) -> None:
+        from robot_soccer.team_adr import BLUE, DEFENSE, PROBE, RED, SELFPLAY
+        from robot_soccer.team_train import summarize
+
+        # Self-play: an attack episode (red attacks, lead robot 0) and two
+        # defense episodes (blue attacks with lead 3; red attacks with lead
+        # 1, and scores).  Then a defense probe red holds and an attack probe.
+        kind = torch.tensor([SELFPLAY, SELFPLAY, SELFPLAY, PROBE, PROBE])
+        episodes = {
+            "kind": kind,
+            "advantaged_team": torch.tensor([RED, BLUE, RED, BLUE, RED]),
+            "lead_robot": torch.tensor([0, 3, 1, 2, 0]),
+            "defense": torch.tensor([False, True, True, True, False]),
+            "probe_knob": torch.tensor([-1, -1, -1, DEFENSE, 0]),
+            "red_goal": torch.tensor([True, False, True, False, True]),
+            "blue_goal": torch.tensor([False, False, False, False, False]),
+            "boundary": torch.zeros(5, dtype=torch.bool),
+            "timeout": torch.tensor([False, True, False, True, False]),
+            "episode_steps": torch.full((5,), 50),
+            "falls": torch.zeros(5, 4, dtype=torch.long),
+            "touched": torch.zeros(5, 4, dtype=torch.bool),
+            "shaping_return": torch.zeros(5, 4),
+            # 1 s episodes, so travel is speed.
+            "travel_m": torch.tensor(
+                [
+                    [2.0, 0.0, 0.0, 0.2],  # lead (0) 2, teammate (1) 0, defenders 0 and 0.2
+                    [1.0, 0.6, 0.0, 3.0],  # lead (3) 3, teammate (2) 0, defenders 1 and 0.6
+                    [0.4, 2.0, 0.0, 0.0],  # lead (1) 2, teammate (0) 0.4, defenders 0 and 0
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ]
+            ),
+        }
+
+        summary = summarize(episodes, step_dt=0.02)
+
+        selfplay = summary["selfplay"]
+        self.assertAlmostEqual(selfplay["defense_share"], 2 / 3)
+        self.assertAlmostEqual(selfplay["advantaged_goal"], 1.0)
+        self.assertAlmostEqual(selfplay["defense_conceded"], 0.5)
+        self.assertEqual(
+            {name: round(value, 4) for name, value in selfplay["speed_by_role"].items()},
+            {"lead": 2.0, "teammate": 0.0, "defenders": 0.1},
+        )
+        self.assertEqual(
+            {name: round(value, 4) for name, value in selfplay["defense_speed_by_role"].items()},
+            {"lead": 2.5, "teammate": 0.2, "defenders": 0.4},
+        )
+        probe = summary["probe"]
+        self.assertAlmostEqual(probe["success"], 1.0)
+        self.assertAlmostEqual(probe["defense_success"], 1.0)
+
 class FrozenActorTest(unittest.TestCase):
     def test_reproduces_the_single_robot_policy_mean_action(self) -> None:
         from pathlib import Path

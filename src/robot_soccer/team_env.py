@@ -123,6 +123,8 @@ class TeamSoccerEnv:
         self.falls = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
         self.shaping_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.regularizer_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
+        # How far each robot's base has walked this episode (statue robots: 0).
+        self.travel = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.reset_tags: dict[str, torch.Tensor] = {}
         # Robot-steps where a blow-up guard bit, since construction.
         self.regularizer_floor_hits = 0
@@ -197,6 +199,7 @@ class TeamSoccerEnv:
         self.falls[ids] = 0
         self.shaping_return[ids] = 0.0
         self.regularizer_return[ids] = 0.0
+        self.travel[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
         for sensor in self.base_contacts:
@@ -273,6 +276,7 @@ class TeamSoccerEnv:
         after_robot = self._robot_state()
         ball_xy = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
         self.touched |= self._near_ball()
+        self.travel += torch.linalg.vector_norm(after_robot["xy"] - before_robot["xy"], dim=-1)
         base_force = torch.stack(
             [
                 torch.linalg.vector_norm(sensor.data.net_forces_w_history[:, :, 0], dim=-1).amax(dim=1)
@@ -329,6 +333,7 @@ class TeamSoccerEnv:
                 "falls": self.falls[done_ids],
                 "shaping_return": self.shaping_return[done_ids],
                 "regularizer_return": self.regularizer_return[done_ids],
+                "travel_m": self.travel[done_ids],
                 **{name: value[done_ids] for name, value in self.reset_tags.items()},
             }
             episodes = {name: value.cpu() for name, value in columns.items()}

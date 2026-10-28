@@ -1,0 +1,134 @@
+"""A tiny stand-in for the four-robot Isaac Lab scene of ``team_env``, for
+CPU tests of the 2v2 task logic (goals, stoppages, records, rewards).
+
+It fakes only what ``TeamSoccerEnv`` touches.  There is no physics: robots
+walk at ``robot_velocity_xy`` (zero unless a test sets it) and the ball
+rolls at its velocity, so a test places the ball and gives it a velocity to
+score.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+
+from robot_soccer.contact import ROBOT_BODY_NAMES
+
+ENV_SPACING_M = 12.0
+LOW_OBSERVATION_DIM = 48
+
+
+def _rows(env_ids: Any, count: int) -> torch.Tensor:
+    if env_ids is None:
+        return torch.arange(count)
+    return torch.as_tensor(env_ids, dtype=torch.long).flatten().cpu()
+
+
+class _Body:
+    """A robot or the ball: root pose and velocity, written and read."""
+
+    def __init__(self, num_envs: int, height_m: float, body_count: int) -> None:
+        quaternion = torch.zeros(num_envs, 4)
+        quaternion[:, 0] = 1.0
+        default_root_state = torch.zeros(num_envs, 13)
+        default_root_state[:, 2] = height_m
+        default_root_state[:, 3] = 1.0
+        self.body_names = list(ROBOT_BODY_NAMES)
+        self.data = SimpleNamespace(
+            root_pos_w=torch.zeros(num_envs, 3),
+            root_quat_w=quaternion,
+            root_lin_vel_w=torch.zeros(num_envs, 3),
+            projected_gravity_b=torch.tensor([[0.0, 0.0, -1.0]]).repeat(num_envs, 1),
+            default_joint_pos=torch.zeros(num_envs, 12),
+            default_root_state=default_root_state,
+            body_pos_w=torch.zeros(num_envs, body_count, 3),
+            applied_torque=torch.zeros(num_envs, 12),
+            joint_acc=torch.zeros(num_envs, 12),
+        )
+
+    def write_root_pose_to_sim(self, pose: torch.Tensor, env_ids: Any = None) -> None:
+        rows = _rows(env_ids, self.data.root_pos_w.shape[0])
+        self.data.root_pos_w[rows] = pose[:, :3]
+        self.data.root_quat_w[rows] = pose[:, 3:7]
+        self.data.body_pos_w[rows] = pose[:, None, :3]
+
+    def write_root_velocity_to_sim(self, velocity: torch.Tensor, env_ids: Any = None) -> None:
+        rows = _rows(env_ids, self.data.root_pos_w.shape[0])
+        self.data.root_lin_vel_w[rows] = velocity[:, :3]
+
+    def write_joint_state_to_sim(self, position: torch.Tensor, velocity: torch.Tensor, env_ids: Any = None) -> None:
+        del position, velocity, env_ids
+
+
+class _BaseContacts:
+    def __init__(self, num_envs: int) -> None:
+        self.data = SimpleNamespace(net_forces_w_history=torch.zeros(num_envs, 3, 1, 3))
+
+    def reset(self, env_ids: Any = None) -> None:
+        self.data.net_forces_w_history[_rows(env_ids, self.data.net_forces_w_history.shape[0])] = 0.0
+
+
+class _SceneEntries(dict):
+    def __init__(self, entries: dict[str, Any], origins: torch.Tensor) -> None:
+        super().__init__(entries)
+        self.env_origins = origins
+
+
+class FakeTeamScene:
+    """The ``ManagerBasedRLEnv`` surface ``TeamSoccerEnv`` uses."""
+
+    def __init__(self, num_envs: int) -> None:
+        self.device = "cpu"
+        self.num_envs = num_envs
+        self.step_dt = 0.02
+        origins = torch.zeros(num_envs, 3)
+        origins[:, 0] = torch.arange(num_envs, dtype=torch.float32) * ENV_SPACING_M
+        self.robots = [_Body(num_envs, 0.30, len(ROBOT_BODY_NAMES)) for _ in range(4)]
+        self.ball = _Body(num_envs, 0.11, 1)
+        entries: dict[str, Any] = {"ball": self.ball}
+        for index, name in enumerate(("robot", "robot_1", "robot_2", "robot_3")):
+            entries[name] = self.robots[index]
+        for name in ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3"):
+            entries[name] = _BaseContacts(num_envs)
+        self.scene = _SceneEntries(entries, origins)
+        self.observation_manager = SimpleNamespace(compute=self._observations)
+        self.action_manager = SimpleNamespace(action=torch.zeros(num_envs, 48), prev_action=torch.zeros(num_envs, 48))
+        # Each robot walks at this env-frame velocity during ``step``.
+        self.robot_velocity_xy = torch.zeros(num_envs, 4, 2)
+
+    def _observations(self) -> dict[str, torch.Tensor]:
+        return {
+            name: torch.zeros(self.num_envs, LOW_OBSERVATION_DIM)
+            for name in ("policy", "robot_1", "robot_2", "robot_3")
+        }
+
+    def _reset_idx(self, env_ids: torch.Tensor) -> None:
+        del env_ids
+
+    def step(self, actions: torch.Tensor) -> None:
+        del actions
+        self.ball.data.root_pos_w += self.ball.data.root_lin_vel_w * self.step_dt
+        for index, robot in enumerate(self.robots):
+            shift = self.robot_velocity_xy[:, index] * self.step_dt
+            robot.data.root_pos_w[:, :2] += shift
+            robot.data.body_pos_w[..., :2] += shift[:, None]
+
+    def place_ball(self, env: int, xy: tuple[float, float], velocity_xy: tuple[float, float] = (0.0, 0.0)) -> None:
+        """Put env ``env``'s ball at env-local ``xy`` rolling at ``velocity_xy``."""
+
+        origin = self.scene.env_origins[env]
+        self.ball.data.root_pos_w[env, :2] = origin[:2] + torch.tensor(xy)
+        self.ball.data.root_lin_vel_w[env, :2] = torch.tensor(velocity_xy)
+
+    def robot_xy(self) -> torch.Tensor:
+        """``[N,4,2]`` env-local robot positions."""
+
+        position = torch.stack([robot.data.root_pos_w[:, :2] for robot in self.robots], dim=1)
+        return position - self.scene.env_origins[:, None, :2]
+
+    def ball_xy(self) -> torch.Tensor:
+        """``[N,2]`` env-local ball positions."""
+
+        return self.ball.data.root_pos_w[:, :2] - self.scene.env_origins[:, :2]

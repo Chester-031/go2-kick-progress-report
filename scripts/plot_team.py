@@ -60,6 +60,8 @@ def main() -> None:
 
     axis = axes[0, 0]
     for parameter in PARAMETERS:
+        if parameter.name not in records[-1]["adr"]["knobs"]:
+            continue  # a knob added after this run
         span = parameter.maximum - parameter.minimum
         low = [(record["adr"]["knobs"][parameter.name]["low"] - parameter.minimum) / span for record in records]
         high = [(record["adr"]["knobs"][parameter.name]["high"] - parameter.minimum) / span for record in records]
@@ -108,6 +110,8 @@ def main() -> None:
         "self-play: advantaged team scores": ("selfplay", "advantaged_goal"),
         "self-play: advantaged team concedes": ("selfplay", "advantaged_conceded"),
         "probe: red scores vs best": ("probe", "success"),
+        "defense probe: red holds vs best": ("probe", "defense_success"),
+        "self-play defense: attacker scores": ("selfplay", "defense_conceded"),
         "self-play: boundary": ("selfplay", "boundary"),
     }
     for label, (kind, column) in series.items():

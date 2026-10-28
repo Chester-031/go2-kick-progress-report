@@ -67,15 +67,20 @@ defend, each ``defender_spot_distance_m`` from its block spot on the line
 from that goal's centre to the ball (``DEFENDER_SPOTS_M``: a keeper 0.7 m
 out and a second defender 1.6 m out), so at the knob's start value of 0
 standing still blocks the shot, and as the knob widens they must move to
-get in its way.  The ball and the lead attacker come from the attack
-ranges, with the ball at least ``DEFENSE_MIN_BALL_GOAL_M`` from goal to
-leave room for the defenders, so the attacker alone could score from
-there; defense episodes only start once every attack stage has opened and
-the ball-goal range reaches that far (``defense_active``).  The defense
-knob is then probed like the others in versus-best slots, with the roles
-swapped: the best policy attacks and the learner, red, defends; success =
-red did not concede.  The same shared policy plays both sides of
-self-play defense episodes, so the attacker also learns to beat defenders.
+get in its way.  The ball and the lead attacker come from the attacker's
+scoring band (``scoring_band_high``: from each knob's start value out to
+where self-play attack episodes stop scoring at least half the time), not
+the whole ADR range, whose edges sit where it scores 20-40% of the time,
+with the ball at least ``DEFENSE_MIN_BALL_GOAL_M`` from goal to leave room
+for the defenders; so the attacker alone would usually score from there.
+Defense episodes only start once every attack stage has opened and the
+ball-goal band reaches ``DEFENSE_TRIGGER_BALL_GOAL_M`` (``defense_active``).
+A ``probe_share`` of them probe the defense knob, in self-play: the
+learner attacks itself, so success = the attack did not score measures
+defense against an attacker that can score (a versus-best probe would
+pit it against the best policy, which may be the untrained first one).
+The same shared policy plays both sides, so the attacker also learns to
+beat defenders.
 
 Starts that do not fit (robots off the field, closer than
 ``ROBOT_SEPARATION_M`` to each other or closer than
@@ -157,6 +162,17 @@ LANE_GUARD_UNTIL_M = 2.0
 # goal, so both spots fit between it and the goal clear of the ball.
 DEFENDER_SPOTS_M = (0.7, 1.6)
 DEFENSE_MIN_BALL_GOAL_M = 2.0
+# The attacker's scoring band (``TeamADR.scoring_band_high``): each attack
+# knob's limits split into SCORING_BINS bins, a bin counting once it holds
+# SCORING_MIN_EPISODES self-play attack episodes of which SCORING_RATE
+# scored; results fade over about SCORING_WINDOW episodes.  Defense
+# episodes start once the ball-goal band reaches DEFENSE_TRIGGER_BALL_GOAL_M,
+# so balls from DEFENSE_MIN_BALL_GOAL_M out to there are ones it scores from.
+SCORING_BINS = 32
+SCORING_MIN_EPISODES = 30
+SCORING_RATE = 0.5
+SCORING_WINDOW = 20000
+DEFENSE_TRIGGER_BALL_GOAL_M = 2.5
 # Base-to-base distance every pair of robots starts apart (the Go2 is about
 # 0.7 m long), and base-to-ball distance every robot starts clear of the ball.
 ROBOT_SEPARATION_M = 0.8
@@ -415,6 +431,10 @@ class TeamADR:
         self._period_successes = torch.zeros(shape, dtype=torch.long)
         self._period_moves = torch.zeros(shape, dtype=torch.long)
         self._period_unplaced = torch.zeros(shape, dtype=torch.long)
+        # Self-play attack episodes and how many of them scored, per knob and
+        # bin of its value (faded; ``scoring_band_high``).
+        self._attempts = torch.zeros(len(PARAMETERS), SCORING_BINS, dtype=torch.float64)
+        self._scored = torch.zeros(len(PARAMETERS), SCORING_BINS, dtype=torch.float64)
 
     def ranges(self) -> torch.Tensor:
         """A copy of the current ``[low, high]`` per knob, in PARAMETERS order."""
@@ -454,17 +474,39 @@ class TeamADR:
 
         return self.lead_stage >= len(self.lead_stages)
 
+    def scoring_band_high(self) -> torch.Tensor:
+        """``[knobs]`` the upper end of the band each knob's value scores in:
+        from its start value outward, every bin (``SCORING_BINS``) with at
+        least ``SCORING_MIN_EPISODES`` recent self-play attack episodes of
+        which at least ``SCORING_RATE`` scored, up to the first bin that
+        falls short or lacks episodes, and never past the knob's range.
+        The start value itself when even its own bin falls short.  Unlike
+        the ADR range, whose edges sit where the attacker scores 20-40% of
+        the time, this is where it scores most of the time; defense
+        episodes draw the attack from it."""
+
+        high = torch.tensor([parameter.start for parameter in PARAMETERS], dtype=torch.float64)
+        for index, parameter in enumerate(PARAMETERS):
+            width = (parameter.maximum - parameter.minimum) / SCORING_BINS
+            first = min(int((parameter.start - parameter.minimum) / width), SCORING_BINS - 1)
+            for bin_index in range(first, SCORING_BINS):
+                attempts = float(self._attempts[index, bin_index])
+                if attempts < SCORING_MIN_EPISODES or float(self._scored[index, bin_index]) < SCORING_RATE * attempts:
+                    break
+                high[index] = parameter.minimum + (bin_index + 1) * width
+        return torch.minimum(high, self._ranges[:, UPPER])
+
     @property
     def defense_active(self) -> bool:
         """Whether defense episodes are being played: they are asked for
-        (``defense_share``), every attack stage has opened, and the attack
-        range reaches a ball DEFENSE_MIN_BALL_GOAL_M from goal, so the
-        attacker alone scores from where defense episodes put the ball."""
+        (``defense_share``), every attack stage has opened, and the attacker
+        scores from a ball DEFENSE_TRIGGER_BALL_GOAL_M from goal
+        (``scoring_band_high``), far enough out for defenders to fit."""
 
         return (
             self.defense_share > 0.0
             and self.lead_done
-            and float(self._ranges[PARAMETER_INDEX["ball_goal_distance_m"], UPPER]) >= DEFENSE_MIN_BALL_GOAL_M
+            and float(self.scoring_band_high()[PARAMETER_INDEX["ball_goal_distance_m"]]) >= DEFENSE_TRIGGER_BALL_GOAL_M
         )
 
     def _open_gate_if_due(self) -> None:
@@ -491,21 +533,23 @@ class TeamADR:
         opponent = torch.full((count,), -1, dtype=torch.long)
         opponent[versus_best] = self.opponent_generation
         opponent[evaluation] = self.eval_opponent
-        defense_active = self.defense_active
         active = torch.tensor(self.active_knobs)
-        # Probes pick a knob; the defense knob joins once defense is active.
-        probed = torch.cat((active, torch.tensor([DEFENSE]))) if defense_active else active
-        knob = probed[torch.randint(0, len(probed), (count,), generator=generator)]
+        knob = active[torch.randint(0, len(active), (count,), generator=generator)]
         edge = torch.randint(0, 2, (count,), generator=generator)
-        # Defense episodes: a share of self-play, and every defense-knob
-        # probe (the learner, red, defends against the best policy).
+        # Defense episodes: a share of self-play once defense is active, a
+        # ``probe_share`` of them probing the defense knob (the learner
+        # attacks itself from its scoring band, so success = no goal
+        # measures defense against an attacker that can score).
         defense = torch.zeros(count, dtype=torch.bool)
-        if defense_active:
+        defense_probe = torch.zeros(count, dtype=torch.bool)
+        if self.defense_active:
             share_draw = torch.rand(count, generator=generator, dtype=torch.float64) < self.defense_share
-            defense = ((kind == SELFPLAY) & share_draw) | ((kind == PROBE) & (knob == DEFENSE))
+            defense = (kind == SELFPLAY) & share_draw
+            probe_draw = torch.rand(count, generator=generator, dtype=torch.float64) < self.probe_share
+            defense_probe = defense & probe_draw
+            knob[defense_probe] = DEFENSE
         advantaged = torch.randint(0, 2, (count,), generator=generator)
         advantaged[kind == PROBE] = RED
-        advantaged[(kind == PROBE) & defense] = BLUE
         lead = 2 * advantaged + torch.randint(0, 2, (count,), generator=generator)
 
         low = self._ranges[:, 0].expand(count, -1).clone()
@@ -524,12 +568,18 @@ class TeamADR:
                 held[index] = False
             low[:, held] = starts[held]
             high[:, held] = starts[held]
-        # Defense episodes draw the defense knob from its range, and the ball
-        # from the attack range but at least DEFENSE_MIN_BALL_GOAL_M out.
-        low[defense, DEFENSE] = self._ranges[DEFENSE, LOWER]
-        high[defense, DEFENSE] = self._ranges[DEFENSE, UPPER]
-        ball_goal = PARAMETER_INDEX["ball_goal_distance_m"]
-        low[defense, ball_goal] = low[defense, ball_goal].clamp(min=DEFENSE_MIN_BALL_GOAL_M)
+        # Defense episodes draw the defense knob from its range, every attack
+        # knob from its scoring band, and the ball at least
+        # DEFENSE_MIN_BALL_GOAL_M out (the band reaches past that).
+        if bool(defense.any()):
+            low[defense, DEFENSE] = self._ranges[DEFENSE, LOWER]
+            high[defense, DEFENSE] = self._ranges[DEFENSE, UPPER]
+            band = self.scoring_band_high()
+            high[defense[:, None] & ~unused[None, :]] = torch.maximum(
+                torch.minimum(high, band[None, :]), low
+            )[defense[:, None] & ~unused[None, :]]
+            ball_goal = PARAMETER_INDEX["ball_goal_distance_m"]
+            low[defense, ball_goal] = low[defense, ball_goal].clamp(min=DEFENSE_MIN_BALL_GOAL_M)
         # Evaluation episodes: a fixed difficulty's ranges, either team attacking.
         difficulty = torch.full((count,), -1.0, dtype=torch.float64)
         eval_rows = torch.nonzero(kind == EVAL).flatten()
@@ -539,7 +589,7 @@ class TeamADR:
             fixed = torch.stack([self.difficulty_ranges(float(value)) for value in difficulty[eval_rows]])
             low[eval_rows] = fixed[:, :, 0]
             high[eval_rows] = fixed[:, :, 1]
-        probe_rows = torch.nonzero(kind == PROBE).flatten()
+        probe_rows = torch.nonzero((kind == PROBE) | defense_probe).flatten()
         pinned = self._ranges[knob[probe_rows], edge[probe_rows]]
         low[probe_rows, knob[probe_rows]] = pinned
         high[probe_rows, knob[probe_rows]] = pinned
@@ -591,14 +641,15 @@ class TeamADR:
         symmetric = ~legal | symmetric_kind
         kind[stuck_probe] = MATCH
         defense &= ~symmetric
+        defense_probe &= ~symmetric
         rows = torch.nonzero(symmetric).flatten()
         if rows.numel():
             robot[rows], yaw[rows], ball[rows], red_side[rows] = match_starts(int(rows.numel()), generator)
             values[rows] = float("nan")
             advantaged[rows] = -1
             lead[rows] = -1
-        knob[kind != PROBE] = -1
-        edge[kind != PROBE] = -1
+        knob[(kind != PROBE) & ~defense_probe] = -1
+        edge[(kind != PROBE) & ~defense_probe] = -1
         return TeamStart(
             robot_xy=robot.float(),
             robot_yaw=torch.atan2(torch.sin(yaw), torch.cos(yaw)).float(),
@@ -618,15 +669,36 @@ class TeamADR:
         )
 
     def record(self, episodes: Mapping[str, torch.Tensor]) -> int:
-        """Add the probe results among finished ``episodes`` (success = red
-        scored, or for the defense knob, where red defends, red did not
-        concede; probes against an older best policy are ignored) and move
-        every edge whose buffer fills.  Returns the number of edge moves."""
+        """Read finished ``episodes``: self-play attack episodes go into the
+        scoring band (``scoring_band_high``); probe results go into their
+        edge's buffer (success = red scored in a versus-best probe, the
+        attack did not score in a self-play defense probe; probes against an
+        older best policy are ignored) and every edge whose buffer fills
+        moves.  Returns the number of edge moves."""
 
         if not episodes:
             return 0
-        current = (episodes["kind"] == PROBE) & (episodes["opponent"] == self.opponent_generation)
-        success_column = torch.where(episodes["probe_knob"] == DEFENSE, ~episodes["blue_goal"], episodes["red_goal"])
+        kind = episodes["kind"]
+        advantaged = episodes["advantaged_team"]
+        attack_scored = torch.where(advantaged == RED, episodes["red_goal"], episodes["blue_goal"])
+        attack = (kind == SELFPLAY) & ~episodes["defense"] & (advantaged >= 0)
+        if bool(attack.any()):
+            fade = (1.0 - 1.0 / SCORING_WINDOW) ** int(attack.sum())
+            self._attempts *= fade
+            self._scored *= fade
+            values = episodes["knob_values"][attack].double()
+            for index, parameter in enumerate(PARAMETERS):
+                known = ~values[:, index].isnan()
+                if not bool(known.any()):
+                    continue
+                width = (parameter.maximum - parameter.minimum) / SCORING_BINS
+                bins = ((values[known, index] - parameter.minimum) / width).long().clamp(0, SCORING_BINS - 1)
+                self._attempts[index].index_add_(0, bins, torch.ones_like(bins, dtype=torch.float64))
+                self._scored[index].index_add_(0, bins, attack_scored[attack][known].double())
+        current = ((kind == PROBE) & (episodes["opponent"] == self.opponent_generation)) | (
+            (kind == SELFPLAY) & (episodes["probe_knob"] == DEFENSE)
+        )
+        success_column = torch.where(episodes["probe_knob"] == DEFENSE, ~attack_scored, episodes["red_goal"])
         moves = 0
         for index, edge, success in zip(
             episodes["probe_knob"][current].tolist(),
@@ -679,13 +751,15 @@ class TeamADR:
         self._buffer_successes.zero_()
 
     def take_period_metrics(self) -> dict[str, Any]:
-        """Ranges now, plus probe results, edge moves and unplaceable probes
-        since the last call (one call per training iteration)."""
+        """Ranges and scoring bands now, plus probe results, edge moves and
+        unplaceable probes since the last call (one call per training
+        iteration)."""
 
         knobs = {}
+        band = self.scoring_band_high().tolist()
         for index, parameter in enumerate(PARAMETERS):
             low, high = self._ranges[index].tolist()
-            knob: dict[str, Any] = {"low": low, "high": high}
+            knob: dict[str, Any] = {"low": low, "high": high, "scoring_band_high": band[index]}
             for edge, edge_name in ((LOWER, "low_edge"), (UPPER, "high_edge")):
                 results = int(self._period_results[index, edge])
                 knob[edge_name] = {
@@ -716,6 +790,8 @@ class TeamADR:
             "opponent_generation": self.opponent_generation,
             "eval_opponent": self.eval_opponent,
             "lead_stage": self.lead_stage,
+            "scoring_attempts": self._attempts.tolist(),
+            "scoring_scored": self._scored.tolist(),
             "generator_state": self.generator.get_state(),
         }
 
@@ -730,4 +806,8 @@ class TeamADR:
         self.opponent_generation = int(state["opponent_generation"])
         self.eval_opponent = int(state["eval_opponent"])
         self.lead_stage = int(state["lead_stage"])
+        # Checkpoints from before the scoring band start it empty.
+        if "scoring_attempts" in state:
+            self._attempts = torch.tensor(state["scoring_attempts"], dtype=torch.float64)
+            self._scored = torch.tensor(state["scoring_scored"], dtype=torch.float64)
         self.generator.set_state(state["generator_state"])

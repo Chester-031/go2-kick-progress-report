@@ -110,7 +110,7 @@ def main() -> None:
         "self-play: advantaged team scores": ("selfplay", "advantaged_goal"),
         "self-play: advantaged team concedes": ("selfplay", "advantaged_conceded"),
         "probe: red scores vs best": ("probe", "success"),
-        "defense probe: red holds vs best": ("probe", "defense_success"),
+        "defense probe: attack held (self-play)": ("selfplay", "defense_probe_success"),
         "self-play defense: attacker scores": ("selfplay", "defense_conceded"),
         "self-play: boundary": ("selfplay", "boundary"),
     }

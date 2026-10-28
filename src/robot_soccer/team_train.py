@@ -9,9 +9,10 @@ of slot (``team_adr``):
 - self-play (the first ``num_envs - num_versus_best_envs - num_eval_envs``):
   the learning policy plays all four robots from ADR starts, and every
   robot's transitions train it.  With ``--defense-share`` that share of
-  them, once every attack stage has opened, are defense episodes: the
-  defenders start near the goal in the shot's path (``team_adr``), so
-  they can stop the goal and the attacker has to beat them;
+  them, once the policy scores from a ball 2.5 m out, are defense
+  episodes: the attacker starts where it already scores and the defenders
+  near the goal in the shot's path (``team_adr``), so the defenders can
+  stop the goal and the attacker has to beat them;
 - versus-best (the next ``num_versus_best_envs``): the learning policy
   plays red and a frozen copy of the best policy plays blue, in ADR probes
   and matches.  When the learner wins enough matches
@@ -212,12 +213,12 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
             if bool(defense.any()):
                 part["defense_conceded"] = float(scored[defense].float().mean())
                 part["defense_speed_by_role"] = speed_by_role(torch.nonzero(rows).flatten()[defense])
-        if index == PROBE:
+            # Defense probes: the attack, from its scoring band, did not score.
             on_defense = episodes["probe_knob"][rows] == DEFENSE
-            if bool((~on_defense).any()):
-                part["success"] = float(episodes["red_goal"][rows][~on_defense].float().mean())
             if bool(on_defense.any()):
-                part["defense_success"] = float((~episodes["blue_goal"][rows][on_defense]).float().mean())
+                part["defense_probe_success"] = float((~scored[on_defense]).float().mean())
+        if index == PROBE:
+            part["success"] = part["red_goal"]
         if index == EVAL:
             score = 0.5 + 0.5 * episodes["red_goal"][rows].float() - 0.5 * episodes["blue_goal"][rows].float()
             difficulty = episodes["eval_difficulty"][rows]
@@ -533,7 +534,7 @@ def run(args: argparse.Namespace) -> int:
                 f"selfplay_goal={summary.get('selfplay', {}).get('advantaged_goal', float('nan')):.3f} "
                 f"probe_success={summary.get('probe', {}).get('success', float('nan')):.3f} "
                 f"slowest_speed={summary.get('selfplay', {}).get('slowest_robot_speed', float('nan')):.2f} "
-                f"defense_success={summary.get('probe', {}).get('defense_success', float('nan')):.3f} "
+                f"defense_success={summary.get('selfplay', {}).get('defense_probe_success', float('nan')):.3f} "
                 f"eval={score(record['eval']['window_score'])} "
                 f"generation={gate.generation} best_window={score(record['gate']['window_score'])} "
                 f"std={record['action_std']:.3f} {ranges} "

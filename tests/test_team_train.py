@@ -70,6 +70,7 @@ class SummaryTest(unittest.TestCase):
             "travel_m": torch.tensor([[2.0, 1.0, 0.0, 1.0], [2.0, 2.0, 2.0, 1.0]]),
             "lead_robot": torch.tensor([-1, -1]),
             "defense": torch.tensor([False, False]),
+            "probe_knob": torch.tensor([-1, -1]),
         }
 
         part = summarize(episodes, step_dt=0.02)["selfplay"]
@@ -81,15 +82,16 @@ class SummaryTest(unittest.TestCase):
         from robot_soccer.team_adr import BLUE, DEFENSE, PROBE, RED, SELFPLAY
         from robot_soccer.team_train import summarize
 
-        # Self-play: an attack episode (red attacks, lead robot 0) and two
+        # Self-play: an attack episode (red attacks, lead robot 0) and three
         # defense episodes (blue attacks with lead 3; red attacks with lead
-        # 1, and scores).  Then a defense probe red holds and an attack probe.
-        kind = torch.tensor([SELFPLAY, SELFPLAY, SELFPLAY, PROBE, PROBE])
+        # 1, and scores; a defense probe, blue attacking with lead 2, held).
+        # Then a versus-best attack probe.
+        kind = torch.tensor([SELFPLAY, SELFPLAY, SELFPLAY, SELFPLAY, PROBE])
         episodes = {
             "kind": kind,
             "advantaged_team": torch.tensor([RED, BLUE, RED, BLUE, RED]),
             "lead_robot": torch.tensor([0, 3, 1, 2, 0]),
-            "defense": torch.tensor([False, True, True, True, False]),
+            "defense": torch.tensor([False, True, True, True, False]),  # row 3 probes defense
             "probe_knob": torch.tensor([-1, -1, -1, DEFENSE, 0]),
             "red_goal": torch.tensor([True, False, True, False, True]),
             "blue_goal": torch.tensor([False, False, False, False, False]),
@@ -114,20 +116,19 @@ class SummaryTest(unittest.TestCase):
         summary = summarize(episodes, step_dt=0.02)
 
         selfplay = summary["selfplay"]
-        self.assertAlmostEqual(selfplay["defense_share"], 2 / 3)
+        self.assertAlmostEqual(selfplay["defense_share"], 3 / 4)
         self.assertAlmostEqual(selfplay["advantaged_goal"], 1.0)
-        self.assertAlmostEqual(selfplay["defense_conceded"], 0.5)
+        self.assertAlmostEqual(selfplay["defense_conceded"], 1 / 3)
+        self.assertAlmostEqual(selfplay["defense_probe_success"], 1.0)
         self.assertEqual(
             {name: round(value, 4) for name, value in selfplay["speed_by_role"].items()},
             {"lead": 2.0, "teammate": 0.0, "defenders": 0.1},
         )
         self.assertEqual(
             {name: round(value, 4) for name, value in selfplay["defense_speed_by_role"].items()},
-            {"lead": 2.5, "teammate": 0.2, "defenders": 0.4},
+            {"lead": 1.6667, "teammate": 0.1333, "defenders": 0.2667},
         )
-        probe = summary["probe"]
-        self.assertAlmostEqual(probe["success"], 1.0)
-        self.assertAlmostEqual(probe["defense_success"], 1.0)
+        self.assertAlmostEqual(summary["probe"]["success"], 1.0)
 
 class FrozenActorTest(unittest.TestCase):
     def test_reproduces_the_single_robot_policy_mean_action(self) -> None:

@@ -36,6 +36,9 @@ def probe_episodes(knob: str, edge: int, successes: list[bool], generation: int 
     count = len(successes)
     return {
         "kind": torch.full((count,), PROBE),
+        "advantaged_team": torch.full((count,), RED),
+        "defense": torch.zeros(count, dtype=torch.bool),
+        "knob_values": torch.full((count, len(PARAMETERS)), float("nan")),
         "probe_knob": torch.full((count,), PARAMETER_INDEX[knob]),
         "probe_edge": torch.full((count,), edge),
         "red_goal": torch.tensor(successes),
@@ -325,14 +328,45 @@ class StartDesignTest(unittest.TestCase):
 
 
 
-def defense_ready(adr: TeamADR, ball_goal_high: float = 3.0) -> TeamADR:
-    """Every attack stage open and the attack ranges wide enough for defense
-    episodes (the ball scoreable from at least DEFENSE_MIN_BALL_GOAL_M)."""
+def attack_results(adr: TeamADR, scores_up_to_m: float, count: int = 6000, seed: int = 0) -> dict[str, torch.Tensor]:
+    """Self-play attack episodes as the trainer records them: knob values
+    drawn uniformly over the current ranges, and the attacker scoring 90% of
+    the time from a ball at most ``scores_up_to_m`` from goal, 10% beyond."""
+
+    generator = torch.Generator().manual_seed(seed)
+    ranges = adr.ranges()
+    values = ranges[:, 0] + (ranges[:, 1] - ranges[:, 0]) * torch.rand(
+        count, len(PARAMETERS), generator=generator, dtype=torch.float64
+    )
+    values[:, OTHERS] = float("nan")
+    values[:, DEFENSE] = float("nan")
+    ball_goal = values[:, PARAMETER_INDEX["ball_goal_distance_m"]]
+    rate = torch.where(ball_goal <= scores_up_to_m, 0.9, 0.1)
+    scored = torch.rand(count, generator=generator, dtype=torch.float64) < rate
+    none = torch.full((count,), -1)
+    return {
+        "kind": torch.full((count,), SELFPLAY),
+        "advantaged_team": torch.full((count,), RED),
+        "defense": torch.zeros(count, dtype=torch.bool),
+        "probe_knob": none,
+        "probe_edge": none,
+        "opponent": none,
+        "red_goal": scored,
+        "blue_goal": torch.zeros(count, dtype=torch.bool),
+        "knob_values": values.float(),
+    }
+
+
+def defense_ready(adr: TeamADR, scores_up_to_m: float = 2.8) -> TeamADR:
+    """Every attack stage open, ranges part-way open, and the attacker's
+    record so far: it scores (90%) from a ball up to ``scores_up_to_m``
+    from goal and rarely beyond, out to the 3.5 m edge of its range."""
 
     adr.lead_stage = len(adr.lead_stages)
-    adr.set_range("ball_goal_distance_m", 0.25, ball_goal_high)
+    adr.set_range("ball_goal_distance_m", 0.25, 3.5)
     adr.set_range("robot_ball_distance_m", 0.45, 2.0)
     adr.set_range("ball_angle_deg", 0.0, 20.0)
+    adr.record(attack_results(adr, scores_up_to_m))
     return adr
 
 
@@ -361,13 +395,20 @@ class DefenseStartTest(unittest.TestCase):
         goal = torch.stack((side * GOAL_CENTER_X_M, torch.zeros_like(side)), dim=1)
         return defenders, goal, start.ball_xy[rows].double()
 
-    def test_no_defense_until_the_attack_stages_open(self) -> None:
+    def test_no_defense_until_the_attacker_scores_from_2_5_m(self) -> None:
+        """Defense waits until the policy can score from a ball far enough
+        out for the defenders to fit in front of goal."""
+
         adr = TeamADR(num_envs=200, num_versus_best_envs=0, seed=4, defense_share=1.0)
-        start = adr(torch.arange(200))
-        self.assertFalse(bool(start.tags["defense"].any()))
-        # Stages open but the ball is never scoreable from 2 m yet: still none.
-        start = defense_ready(adr, ball_goal_high=1.5)(torch.arange(200))
-        self.assertFalse(bool(start.tags["defense"].any()))
+        self.assertFalse(bool(adr(torch.arange(200)).tags["defense"].any()))
+        # Stages open, but it only scores from up to 2.3 m: still none.
+        adr = defense_ready(TeamADR(num_envs=200, num_versus_best_envs=0, seed=4, defense_share=1.0), 2.3)
+        self.assertFalse(bool(adr(torch.arange(200)).tags["defense"].any()))
+        adr = defense_ready(TeamADR(num_envs=200, num_versus_best_envs=0, seed=4, defense_share=1.0), 2.8)
+        self.assertTrue(bool(adr(torch.arange(200)).tags["defense"].any()))
+        band = adr.take_period_metrics()["knobs"]["ball_goal_distance_m"]["scoring_band_high"]
+        self.assertGreater(band, 2.5)
+        self.assertLessEqual(band, 2.8)
 
     def test_a_share_of_selfplay_defends(self) -> None:
         adr = defense_ready(TeamADR(num_envs=1000, num_versus_best_envs=0, seed=5, defense_share=0.25))
@@ -376,6 +417,21 @@ class DefenseStartTest(unittest.TestCase):
         self.assertLess(share, 0.32)
         off = defense_ready(TeamADR(num_envs=200, num_versus_best_envs=0, seed=5))
         self.assertFalse(bool(off(torch.arange(200)).tags["defense"].any()))
+
+    def test_the_attacker_starts_where_it_scores(self) -> None:
+        """Defense episodes draw the attack from the band the attacker
+        scores in (here the ball up to 2.8 m from goal), not the whole range
+        (out to 3.5 m), which ordinary self-play still uses."""
+
+        adr = defense_ready(TeamADR(num_envs=1000, num_versus_best_envs=0, seed=9, defense_share=0.5))
+        start = adr(torch.arange(1000))
+        ball_goal = start.tags["knob_values"][:, PARAMETER_INDEX["ball_goal_distance_m"]]
+        defense = start.tags["defense"]
+        attack = ~defense & (start.tags["advantaged_team"] >= 0)
+        self.assertGreater(int(defense.sum()), 300)
+        self.assertGreaterEqual(float(ball_goal[defense].min()), DEFENSE_MIN_BALL_GOAL_M - 1e-4)
+        self.assertLessEqual(float(ball_goal[defense].max()), 2.8)
+        self.assertGreater(float(ball_goal[attack].max()), 3.0)
 
     def test_defenders_start_in_the_shot_path_near_goal(self) -> None:
         adr = defense_ready(TeamADR(num_envs=400, num_versus_best_envs=0, seed=6, defense_share=1.0))
@@ -388,11 +444,8 @@ class DefenseStartTest(unittest.TestCase):
         to_goal = torch.linalg.vector_norm(defenders - goal[:, None], dim=-1)
         torch.testing.assert_close(to_goal[:, 0], torch.full_like(to_goal[:, 0], DEFENDER_SPOTS_M[0]))
         torch.testing.assert_close(to_goal[:, 1], torch.full_like(to_goal[:, 1], DEFENDER_SPOTS_M[1]))
-        # The ball is where the attacker scores from alone: inside the attack
-        # range, and far enough out for the defenders to fit in front of goal.
         ball_goal = torch.linalg.vector_norm(ball - goal, dim=-1)
         self.assertGreaterEqual(float(ball_goal.min()), DEFENSE_MIN_BALL_GOAL_M - 1e-4)
-        self.assertLessEqual(float(ball_goal.max()), 3.0 + 1e-4)
         self.assertTrue(bool(start_is_legal(start.robot_xy[rows].double(), ball).all()))
 
     def test_the_defense_knob_moves_defenders_off_their_spots(self) -> None:
@@ -410,17 +463,26 @@ class DefenseStartTest(unittest.TestCase):
         knob = PARAMETER_INDEX["defender_spot_distance_m"]
         torch.testing.assert_close(start.tags["knob_values"][rows, knob], torch.ones(rows.numel()))
 
-    def test_defense_probes_have_the_best_policy_attack(self) -> None:
-        adr = defense_ready(TeamADR(num_envs=1200, num_versus_best_envs=1200, seed=8, defense_share=0.25))
-        start = adr(torch.arange(1200))
-        probe = start.tags["kind"] == PROBE
-        on_defense = probe & (start.tags["probe_knob"] == DEFENSE)
-        # One knob among the probed ones: about a sixth of probes.
-        self.assertGreater(int(on_defense.sum()), 50)
-        self.assertTrue(bool((start.tags["defense"] == on_defense).all()))
-        self.assertTrue(bool((start.tags["advantaged_team"][on_defense] == BLUE).all()))
-        self.assertTrue(bool((start.tags["lead_robot"][on_defense] >= 2).all()))
-        self.assertTrue(bool((start.tags["advantaged_team"][probe & ~on_defense] == RED).all()))
+    def test_defense_is_probed_in_selfplay(self) -> None:
+        """The learner attacks itself from its scoring band, so a defense
+        probe measures defense against an attacker that can score; versus-best
+        probes keep to the attack knobs."""
+
+        adr = defense_ready(TeamADR(num_envs=1600, num_versus_best_envs=600, seed=8, defense_share=0.5))
+        adr.set_range("defender_spot_distance_m", 0.0, 0.6)
+        start = adr(torch.arange(1600))
+        kind, knob, defense = start.tags["kind"], start.tags["probe_knob"], start.tags["defense"]
+        self.assertNotIn(DEFENSE, set(knob[kind == PROBE].tolist()))
+        probe = defense & (knob == DEFENSE)
+        self.assertTrue(bool((kind[probe] == SELFPLAY).all()))
+        share = float(probe.sum()) / float(defense.sum())
+        self.assertGreater(share, 0.35)
+        self.assertLess(share, 0.65)
+        pinned = start.tags["knob_values"][probe, DEFENSE]
+        edge = start.tags["probe_edge"][probe]
+        torch.testing.assert_close(pinned[edge == UPPER], torch.full_like(pinned[edge == UPPER], 0.6))
+        torch.testing.assert_close(pinned[edge == LOWER], torch.zeros_like(pinned[edge == LOWER]))
+
 
 class TeamADRTest(unittest.TestCase):
     def test_success_widens_and_failure_narrows_an_edge(self) -> None:
@@ -440,15 +502,24 @@ class TeamADRTest(unittest.TestCase):
         adr.record(probe_episodes("facing_error_deg", UPPER, [True] * 3 + [False] * 7))
         self.assertTrue(torch.equal(adr.ranges(), before))
 
-    def test_a_defense_probe_succeeds_when_the_learner_does_not_concede(self) -> None:
-        adr = TeamADR(num_envs=1, num_versus_best_envs=1, buffer_size=4, defense_share=0.25)
-        held = probe_episodes("defender_spot_distance_m", UPPER, [False] * 4)
-        adr.record(held)
-        self.assertGreater(adr.ranges()[DEFENSE, UPPER].item(), 0.0)
+    def test_a_defense_probe_succeeds_when_the_attack_does_not_score(self) -> None:
+        adr = TeamADR(num_envs=1, num_versus_best_envs=0, buffer_size=4, defense_share=0.25)
+
+        def defense_probes(scored: bool) -> dict[str, torch.Tensor]:
+            episodes = probe_episodes("defender_spot_distance_m", UPPER, [False] * 4)
+            episodes["kind"] = torch.full((4,), SELFPLAY)
+            episodes["opponent"] = torch.full((4,), -1)
+            episodes["defense"] = torch.ones(4, dtype=torch.bool)
+            # Blue attacks in two episodes, red in the other two.
+            episodes["advantaged_team"] = torch.tensor([BLUE, BLUE, RED, RED])
+            episodes["blue_goal"] = torch.tensor([scored, scored, False, False])
+            episodes["red_goal"] = torch.tensor([False, False, scored, scored])
+            return episodes
+
+        adr.record(defense_probes(scored=False))
         widened_to = adr.ranges()[DEFENSE, UPPER].item()
-        conceded = probe_episodes("defender_spot_distance_m", UPPER, [False] * 4)
-        conceded["blue_goal"] = torch.ones(4, dtype=torch.bool)
-        adr.record(conceded)
+        self.assertGreater(widened_to, 0.0)
+        adr.record(defense_probes(scored=True))
         self.assertLess(adr.ranges()[DEFENSE, UPPER].item(), widened_to)
 
     def test_probes_against_an_older_best_are_ignored(self) -> None:

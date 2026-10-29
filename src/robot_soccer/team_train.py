@@ -197,6 +197,9 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
         speed = episodes["travel_m"][rows] / seconds
         part["speed_per_robot"] = float(speed.mean())
         part["slowest_robot_speed"] = float(speed.amin(dim=1).mean())
+        # What the stock motion penalties (not in the reward) would have
+        # charged per robot-second: rises with harsh, jittery gaits.
+        part["motion_cost_per_second"] = float((episodes["motion_cost"][rows] / seconds).mean())
         if index == SELFPLAY:
             # Attack episodes (an ADR start) and defense episodes (the same,
             # with the defenders near goal) are reported apart.
@@ -506,11 +509,8 @@ def run(args: argparse.Namespace) -> int:
                 "magnet_coef": algorithm.magnet_coef,
                 "learning_rate": float(algorithm.learning_rate),
                 "action_std": float(policy.std.mean()),
-                # Robot-steps since this process started where a blow-up guard bit.
-                "blowup_guards": {
-                    "regularizer_floor_hits": env.regularizer_floor_hits,
-                    "observation_clips": env.observation_clips,
-                },
+                # Robot-steps since this process started where the blow-up guard bit.
+                "blowup_guards": {"observation_clips": env.observation_clips},
                 "timing": {
                     "rollout_seconds": rollout_seconds,
                     "update_seconds": update_seconds,

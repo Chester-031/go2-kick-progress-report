@@ -18,8 +18,13 @@ Rewards, per robot: +1 when its team scores and -1 when it concedes, plus
 the potential-based shaping of ``shaping`` (ball to the goal its team
 attacks, the robot to the ball, base height, upright; zero potential after
 any terminal transition, so the horizon is a true finite horizon and PPO
-never bootstraps across it), plus the stock Go2 motion regularizers (joint
-torque, joint acceleration, action rate at the stock weights).
+never bootstraps across it).  There are no motion penalties: with the stock
+Go2 regularizers in the reward, standing still cost less than trying, so
+robots that could not count on scoring (the three away from the ball, and
+an attacker facing defenders) learned to stand still.  The stock
+regularizers (joint torque, joint acceleration, action rate at the stock
+weights) are still measured per robot and logged as ``motion_cost``, to
+watch for harsh gaits.
 
 Each robot's observation (``TEAM_OBSERVATION_DIM``) is the single-robot
 70-D observation (``observations.build_entity_observation``: 48-D stock
@@ -67,18 +72,15 @@ OUTCOMES = ("red_goal", "blue_goal", "boundary", "timeout")
 # A robot touches the ball when the ball's centre is this close to one of
 # its body origins (``TeamSoccerEnv._near_ball``).
 TOUCH_DISTANCE_M = 0.21
-# Guards against a physics blow-up (robots colliding can spike a joint's
-# acceleration and velocity by orders of magnitude for a tick).  The motion
-# penalty of a normal step is at most about 0.3 per robot, a goal is 1; one
-# blow-up tick cost about -600 and sent PPO's value loss to infinity
-# (velocity pilot, iteration 1517).  Both bounds only touch such ticks, and
-# the environment counts how often they bite.
-REGULARIZER_FLOOR = -1.0
+# Guard against a physics blow-up (robots colliding can spike a joint's
+# velocity by orders of magnitude for a tick): observations are clipped to
+# this, and the environment counts how often it bites.
 OBSERVATION_LIMIT = 100.0
-# Stock Go2 regularizer weights (per second; times the 0.02 s step).
-TORQUE_WEIGHT = -2.0e-4
-JOINT_ACCELERATION_WEIGHT = -2.5e-7
-ACTION_RATE_WEIGHT = -0.01
+# Stock Go2 regularizer weights (per second; times the 0.02 s step), used
+# only for the logged motion cost.
+TORQUE_WEIGHT = 2.0e-4
+JOINT_ACCELERATION_WEIGHT = 2.5e-7
+ACTION_RATE_WEIGHT = 0.01
 
 
 class TeamSoccerEnv:
@@ -122,12 +124,11 @@ class TeamSoccerEnv:
         self.down = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
         self.falls = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
         self.shaping_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        self.regularizer_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
+        self.motion_cost = torch.zeros(n, NUM_ROBOTS, device=self.device)
         # How far each robot's base has walked this episode (statue robots: 0).
         self.travel = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.reset_tags: dict[str, torch.Tensor] = {}
-        # Robot-steps where a blow-up guard bit, since construction.
-        self.regularizer_floor_hits = 0
+        # Robot-steps where the blow-up guard bit, since construction.
         self.observation_clips = 0
         self._reset_idx(torch.arange(n, device=self.device))
         self.observation = self._observe()
@@ -198,7 +199,7 @@ class TeamSoccerEnv:
         self.down[ids] = False
         self.falls[ids] = 0
         self.shaping_return[ids] = 0.0
-        self.regularizer_return[ids] = 0.0
+        self.motion_cost[ids] = 0.0
         self.travel[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
@@ -304,16 +305,13 @@ class TeamSoccerEnv:
         terminal = done[:, None].expand(n, NUM_ROBOTS).reshape(-1)
         shaping, _ = self.shaping(before, self._shaping_state(after_robot, ball_xy), terminal)
         shaping = shaping.reshape(n, NUM_ROBOTS)
-        regularizer = self._regularizers()
-        self.regularizer_floor_hits += int((regularizer < REGULARIZER_FLOOR).sum())
-        regularizer = regularizer.clamp(min=REGULARIZER_FLOOR)
         red_score = red_goal.float() - blue_goal.float()
         goal_reward = torch.where(self.is_red[None, :], red_score[:, None], -red_score[:, None])
-        reward = goal_reward + shaping + regularizer
+        reward = goal_reward + shaping
         if not bool(torch.isfinite(reward).all()):
             raise RuntimeError("non-finite reward")
         self.shaping_return += shaping
-        self.regularizer_return += regularizer
+        self.motion_cost += self._motion_cost()
 
         done_ids = torch.nonzero(done).flatten()
         episodes: dict[str, torch.Tensor] = {}
@@ -332,7 +330,7 @@ class TeamSoccerEnv:
                 "touched": self.touched[done_ids],
                 "falls": self.falls[done_ids],
                 "shaping_return": self.shaping_return[done_ids],
-                "regularizer_return": self.regularizer_return[done_ids],
+                "motion_cost": self.motion_cost[done_ids],
                 "travel_m": self.travel[done_ids],
                 **{name: value[done_ids] for name, value in self.reset_tags.items()},
             }
@@ -358,8 +356,10 @@ class TeamSoccerEnv:
             dim=1,
         )
 
-    def _regularizers(self) -> torch.Tensor:
-        """``[N,4]`` the stock motion regularizers of the last step."""
+    def _motion_cost(self) -> torch.Tensor:
+        """``[N,4]`` what the stock Go2 motion regularizers would have
+        charged each robot for the last step (positive; logged only, not
+        part of the reward)."""
 
         manager = self.scene.action_manager
         rate = (manager.action - manager.prev_action).reshape(self.num_envs, NUM_ROBOTS, 12).square().sum(dim=2)

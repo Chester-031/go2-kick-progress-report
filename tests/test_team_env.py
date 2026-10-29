@@ -53,5 +53,26 @@ class TravelTest(unittest.TestCase):
         torch.testing.assert_close(travel, torch.tensor([0.0, 1.0, 0.0, 0.0]), atol=1e-4, rtol=0.0)
 
 
+class MotionCostTest(unittest.TestCase):
+    def test_motion_is_logged_but_not_penalized(self) -> None:
+        """Moving costs a robot nothing in reward: with motion penalties,
+        standing still beat trying whenever a goal was uncertain."""
+
+        rewards, records = [], []
+        for strain in (False, True):
+            scene, env = make_env()
+            if strain:
+                scene.robots[0].data.applied_torque[:] = 20.0
+                scene.robots[0].data.joint_acc[:] = 500.0
+                scene.action_manager.action[:, :12] = 1.0
+            _, reward, _, _ = env.step(STAND)
+            shoot_at_red_goal(scene, env, 0)
+            _, _, _, extras = env.step(STAND)
+            rewards.append(reward)
+            records.append(extras["episodes"])
+        torch.testing.assert_close(rewards[0], rewards[1])
+        self.assertEqual(float(records[0]["motion_cost"][0, 0]), 0.0)
+        self.assertGreater(float(records[1]["motion_cost"][0, 0]), 0.0)
+
 if __name__ == "__main__":
     unittest.main()

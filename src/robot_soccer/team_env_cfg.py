@@ -18,8 +18,8 @@ ball, filtered by every robot body (76 filters per environment with four
 robots), hung or crashed Isaac Sim 4.5 at startup in 4 of 9 launches (0 of
 4 without it), and PhysX refuses a robot-side sensor over several bodies
 with one ball filter.  ``team_env`` tells touches from geometry instead.
-The scene keeps no reward terms: the 2v2 environment computes the stock
-motion regularizers per robot itself.
+The scene keeps no reward terms: the 2v2 environment computes its rewards
+(and the logged motion cost) per robot itself.
 
 Importing this module needs Isaac Lab (launch the app first).
 """
@@ -85,7 +85,7 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
             observations.actions.params = {"action_name": action}
 
         self.scene.robot_ball_contact = None
-        # The environment computes the motion regularizers per robot.
+        # The environment computes its rewards per robot.
         for name in self.rewards.__dataclass_fields__:
             setattr(self.rewards, name, None)
         # Four robots per environment: room for four times the contacts.

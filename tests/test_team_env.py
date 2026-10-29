@@ -74,5 +74,69 @@ class MotionCostTest(unittest.TestCase):
         self.assertEqual(float(records[0]["motion_cost"][0, 0]), 0.0)
         self.assertGreater(float(records[1]["motion_cost"][0, 0]), 0.0)
 
+
+class FloorContactTest(unittest.TestCase):
+    """A robot is charged when a part other than its feet is on the floor:
+    once per touchdown and then for every step it stays down."""
+
+    @staticmethod
+    def pair(touchdown: float = 1.0, per_second: float = 2.0) -> tuple[list[FakeTeamScene], list[TeamSoccerEnv]]:
+        """Two identical environments (same starts) with the penalty on."""
+
+        scenes, envs = [], []
+        for _ in range(2):
+            scene = FakeTeamScene(num_envs=2)
+            envs.append(
+                TeamSoccerEnv(
+                    scene=scene,
+                    reset_sampler=TeamADR(num_envs=2, num_versus_best_envs=0, seed=5),
+                    shaping=PotentialShaping(ShapingWeights(), gamma=0.99),
+                    floor_contact_penalty=touchdown,
+                    floor_contact_penalty_per_second=per_second,
+                )
+            )
+            scenes.append(scene)
+        return scenes, envs
+
+    def test_lying_down_costs_a_touchdown_then_every_step(self) -> None:
+        scenes, envs = self.pair()
+        # Robot 1 of the second environment lies on its belly: base and
+        # hips a few centimetres off the floor, the same in both scenes
+        # otherwise.
+        robot = scenes[1].robots[1].data
+        robot.body_pos_w[0, :, 2] = 0.05
+        differences = []
+        for _ in range(3):
+            rewards = [env.step(STAND)[1] for env in envs]
+            differences.append(rewards[1][0] - rewards[0][0])
+        step = 2.0 * scenes[0].step_dt
+        torch.testing.assert_close(differences[0], torch.tensor([0.0, -1.0 - step, 0.0, 0.0]))
+        torch.testing.assert_close(differences[1], torch.tensor([0.0, -step, 0.0, 0.0]))
+        torch.testing.assert_close(differences[2], torch.tensor([0.0, -step, 0.0, 0.0]))
+
+    def test_feet_on_the_floor_are_free_and_a_robot_on_its_side_is_not(self) -> None:
+        scenes, envs = self.pair()
+        # Robot 0: standing, only its feet low.  Robot 2: tipped onto its side
+        # (gravity along its body y axis) with every part at standing height.
+        names = scenes[1].robots[0].body_names
+        feet = [index for index, name in enumerate(names) if name.endswith("_foot")]
+        scenes[1].robots[0].data.body_pos_w[0, feet, 2] = 0.02
+        scenes[1].robots[2].data.projected_gravity_b[0] = torch.tensor([0.0, -1.0, 0.0])
+        rewards = [env.step(STAND)[1] for env in envs]
+        difference = rewards[1][0] - rewards[0][0]
+        self.assertAlmostEqual(float(difference[0]), 0.0, places=5)
+        self.assertLess(float(difference[2]), -1.0)
+
+    def test_episodes_record_time_on_the_floor(self) -> None:
+        scenes, envs = self.pair()
+        scenes[0].robots[3].data.body_pos_w[0, :, 2] = 0.05
+        for _ in range(3):
+            envs[0].step(STAND)
+        shoot_at_red_goal(scenes[0], envs[0], 0)
+        episodes = envs[0].step(STAND)[3]["episodes"]
+        self.assertEqual(episodes["floor_touchdowns"][0].tolist(), [0, 0, 0, 1])
+        torch.testing.assert_close(episodes["floor_seconds"][0], torch.tensor([0.0, 0.0, 0.0, 4 * scenes[0].step_dt]))
+
+
 if __name__ == "__main__":
     unittest.main()

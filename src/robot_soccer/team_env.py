@@ -24,7 +24,13 @@ robots that could not count on scoring (the three away from the ball, and
 an attacker facing defenders) learned to stand still.  The stock
 regularizers (joint torque, joint acceleration, action rate at the stock
 weights) are still measured per robot and logged as ``motion_cost``, to
-watch for harsh gaits.
+watch for harsh gaits.  What is charged is a robot having any part but its
+feet on the floor (``floor_contact_penalty`` once per touchdown, then
+``floor_contact_penalty_per_second`` while it stays down): without motion
+penalties robots spent about half the match on their backs, and with them
+they moved kneeling on their rear shins.  Being on the floor is judged
+from geometry (``TeamSoccerEnv._on_floor``): the scene has no floor contact
+sensor on every link.
 
 Each robot's observation (``TEAM_OBSERVATION_DIM``) is the single-robot
 70-D observation (``observations.build_entity_observation``: 48-D stock
@@ -39,6 +45,7 @@ ids being reset; its tags come back in the finished-episode records
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable
 
 import torch
@@ -76,6 +83,23 @@ TOUCH_DISTANCE_M = 0.21
 # velocity by orders of magnitude for a tick): observations are clipped to
 # this, and the environment counts how often it bites.
 OBSERVATION_LIMIT = 100.0
+# A robot has a part other than its feet on the floor when it is tilted
+# more than 60 degrees (its up axis below FLOOR_TILT_UP_Z: on its side or
+# back, something else must be touching), or a link's origin is below that
+# link's height here (metres; name fragments, first match).  Calibrated on
+# recorded 2v2 play: in upright walking the base stays above 0.24 m, the
+# knees (calf origins) above 0.05 m, hips, thighs and upper head above
+# 0.13 m and the lower head above 0.065 m; a knee origin within 3 cm of the
+# floor is the shin lying on it.  Feet are never counted.
+FLOOR_TILT_UP_Z = 0.5
+FLOOR_LINK_HEIGHT_M = {
+    "base": 0.12,
+    "_calf": 0.03,
+    "_hip": 0.06,
+    "_thigh": 0.06,
+    "Head_upper": 0.06,
+    "Head_lower": 0.04,
+}
 # Stock Go2 regularizer weights (per second; times the 0.02 s step), used
 # only for the logged motion cost.
 TORQUE_WEIGHT = 2.0e-4
@@ -95,7 +119,14 @@ class TeamSoccerEnv:
         shaping: PotentialShaping,
         episode_seconds: float = 20.0,
         geometry: FieldGeometry = FieldGeometry(),
+        floor_contact_penalty: float = 0.0,
+        floor_contact_penalty_per_second: float = 0.0,
     ) -> None:
+        """``floor_contact_penalty``: reward taken from a robot each time a
+        part other than its feet touches down on the floor;
+        ``floor_contact_penalty_per_second``: taken per second while one
+        stays there (``_on_floor``).  Both 0 by default (no charge)."""
+
         self.scene = scene
         self.device = torch.device(scene.device)
         self.num_envs = int(scene.num_envs)
@@ -106,6 +137,17 @@ class TeamSoccerEnv:
             if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
                 raise RuntimeError(f"robot bodies changed: {robot.body_names}")
         self.step_dt = float(scene.step_dt)
+        self.floor_contact_penalty = float(floor_contact_penalty)
+        self.floor_contact_penalty_per_second = float(floor_contact_penalty_per_second)
+        # Per body (robot order): the height its origin counts as on the
+        # floor below; feet never (-inf).
+        self.floor_link_height = torch.tensor(
+            [
+                next((height for fragment, height in FLOOR_LINK_HEIGHT_M.items() if fragment in name), -math.inf)
+                for name in self.robots[0].body_names
+            ],
+            device=self.device,
+        )
         self.max_episode_length = round(episode_seconds / self.step_dt)
         self.reset_sampler = reset_sampler
         self.shaping = shaping
@@ -125,6 +167,9 @@ class TeamSoccerEnv:
         self.falls = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
         self.shaping_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.motion_cost = torch.zeros(n, NUM_ROBOTS, device=self.device)
+        self.on_floor = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+        self.floor_touchdowns = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
+        self.floor_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
         # How far each robot's base has walked this episode (statue robots: 0).
         self.travel = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.reset_tags: dict[str, torch.Tensor] = {}
@@ -200,6 +245,9 @@ class TeamSoccerEnv:
         self.falls[ids] = 0
         self.shaping_return[ids] = 0.0
         self.motion_cost[ids] = 0.0
+        self.on_floor[ids] = False
+        self.floor_touchdowns[ids] = 0
+        self.floor_seconds[ids] = 0.0
         self.travel[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
@@ -307,7 +355,16 @@ class TeamSoccerEnv:
         shaping = shaping.reshape(n, NUM_ROBOTS)
         red_score = red_goal.float() - blue_goal.float()
         goal_reward = torch.where(self.is_red[None, :], red_score[:, None], -red_score[:, None])
-        reward = goal_reward + shaping
+        on_floor = self._on_floor()
+        touchdown = on_floor & ~self.on_floor
+        self.on_floor = on_floor
+        self.floor_touchdowns += touchdown.long()
+        self.floor_seconds += self.step_dt * on_floor.float()
+        floor_charge = (
+            self.floor_contact_penalty * touchdown.float()
+            + self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()
+        )
+        reward = goal_reward + shaping - floor_charge
         if not bool(torch.isfinite(reward).all()):
             raise RuntimeError("non-finite reward")
         self.shaping_return += shaping
@@ -331,6 +388,8 @@ class TeamSoccerEnv:
                 "falls": self.falls[done_ids],
                 "shaping_return": self.shaping_return[done_ids],
                 "motion_cost": self.motion_cost[done_ids],
+                "floor_touchdowns": self.floor_touchdowns[done_ids],
+                "floor_seconds": self.floor_seconds[done_ids],
                 "travel_m": self.travel[done_ids],
                 **{name: value[done_ids] for name, value in self.reset_tags.items()},
             }
@@ -355,6 +414,18 @@ class TeamSoccerEnv:
             ],
             dim=1,
         )
+
+    def _on_floor(self) -> torch.Tensor:
+        """``[N,4]`` whether each robot has a part other than its feet on
+        the floor, from geometry: tilted past ``FLOOR_TILT_UP_Z`` or a
+        link's origin below its ``FLOOR_LINK_HEIGHT_M``.  Unlike the base
+        contact sensors behind the ``falls`` count, this sees knees and
+        shins, and ignores bumps into other robots or the ball."""
+
+        height = torch.stack([robot.data.body_pos_w[..., 2] for robot in self.robots], dim=1)
+        low = (height - self.origins[:, None, None, 2] < self.floor_link_height).any(dim=2)
+        up_z = torch.stack([-robot.data.projected_gravity_b[:, 2] for robot in self.robots], dim=1)
+        return low | (up_z < FLOOR_TILT_UP_Z)
 
     def _motion_cost(self) -> torch.Tensor:
         """``[N,4]`` what the stock Go2 motion regularizers would have

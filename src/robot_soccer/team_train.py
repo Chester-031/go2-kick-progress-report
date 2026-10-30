@@ -31,8 +31,15 @@ of slot (``team_adr``):
   single-robot checkpoint (70 inputs) sees the first 70 features of the 2v2
   observation with its opponent slot zeroed, as in its own training.
 
+The learner and the best policy decide at ``--policy-hz`` (each decision
+held over the 50 Hz ticks up to the next, ``TeamSoccerEnv.step_held``; 50 is
+one tick a decision).  A frozen ``--eval-checkpoint`` always acts every tick,
+the rate it was trained at.  ``--gamma`` and ``--lam`` are given per 50 Hz
+tick and PPO gets them per decision (``gamma ** ticks``), so the horizon stays
+the same number of seconds at every rate.
+
 Only red's transitions train in versus-best and evaluation slots.  Each
-PPO iteration collects ``--steps-per-env`` steps in every environment,
+PPO iteration collects ``--steps-per-env`` decisions in every environment,
 feeding finished episodes to ADR and the match records as they finish,
 then runs one PPO update (``regularized_ppo``: RSL-RL 3.1 PPO plus
 Ataraxos' two reverse-KL penalties, toward the data-collection policy and
@@ -87,7 +94,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--num-versus-best-envs", type=int, help="default: a quarter of --num-envs")
     parser.add_argument("--num-eval-envs", type=int, help="default: a quarter of --num-envs")
-    parser.add_argument("--steps-per-env", type=int, default=24)
+    parser.add_argument("--steps-per-env", type=int, default=24, help="policy decisions per PPO iteration")
+    parser.add_argument("--policy-hz", type=int, default=50, help="policy decisions per second; must divide 50")
     parser.add_argument("--iterations", type=int, default=40000, help="last iteration to run")
     parser.add_argument("--checkpoint-interval", type=int, default=100)
     parser.add_argument("--seed", type=int, default=83001)
@@ -267,9 +275,12 @@ def run(args: argparse.Namespace) -> int:
     from .runtime import policy_module, prepare_output_directory, runner_config
     from .shaping import PotentialShaping, ShapingWeights
     from .team_adr import EVAL, TeamADR
-    from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TeamSoccerEnv
+    from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TICK_HZ, TeamSoccerEnv
     from .team_env_cfg import team_soccer_env_cfg
 
+    if TICK_HZ % args.policy_hz:
+        raise ValueError(f"--policy-hz must divide the {TICK_HZ} Hz tick rate")
+    ticks = TICK_HZ // args.policy_hz
     settings = dataclasses.replace(
         DIRECT_JOINT_TRAINING,
         **{name: getattr(args, name) for name in DEFAULTS},
@@ -277,6 +288,7 @@ def run(args: argparse.Namespace) -> int:
         iterations=args.iterations,
         checkpoint_interval=args.checkpoint_interval,
     )
+    settings = dataclasses.replace(settings, gamma=args.gamma**ticks, lam=args.lam**ticks)
     num_envs = args.num_envs
     versus = num_envs // 4 if args.num_versus_best_envs is None else args.num_versus_best_envs
     eval_envs = num_envs // 4 if args.num_eval_envs is None else args.num_eval_envs
@@ -318,7 +330,7 @@ def run(args: argparse.Namespace) -> int:
     env = TeamSoccerEnv(
         scene=scene,
         reset_sampler=adr,
-        shaping=PotentialShaping(ShapingWeights(), gamma=settings.gamma),
+        shaping=PotentialShaping(ShapingWeights(), gamma=args.gamma),
         floor_contact_penalty=args.floor_contact_penalty,
         floor_contact_penalty_per_second=args.floor_contact_penalty_per_second,
     )
@@ -343,17 +355,15 @@ def run(args: argparse.Namespace) -> int:
         if frozen_inputs not in (POLICY_OBSERVATION_DIM, TEAM_OBSERVATION_DIM):
             raise ValueError(f"evaluation checkpoint reads {frozen_inputs} features")
 
-    def eval_action(value: torch.Tensor) -> torch.Tensor:
-        """Blue's actions in the evaluation slots: the lagged learner's
-        samples, or the frozen checkpoint's mean action."""
+    def frozen_every_tick(action: torch.Tensor, value: torch.Tensor) -> None:
+        """Blue's actions in the evaluation slots against a frozen checkpoint:
+        its mean action, every tick (``step_held``)."""
 
-        if frozen is None:
-            return lagged.act(blue(value, eval_rows))
         observation = value[eval_rows, 2:, :frozen_inputs].reshape(-1, frozen_inputs)
         if frozen_inputs == POLICY_OBSERVATION_DIM:
             observation = observation.clone()
             observation[:, SINGLE_ROBOT_OPPONENT_COLUMNS] = 0.0
-        return frozen(observation)
+        action[eval_rows, 2:] = frozen(observation).reshape(eval_envs, 2, 12)
 
     class LearnerView:
         """What the RSL-RL runner sees: the learner's rows."""
@@ -428,6 +438,8 @@ def run(args: argparse.Namespace) -> int:
             "versus_best_envs": versus,
             "eval_envs": eval_envs,
             "control": args.control,
+            "policy_hz": args.policy_hz,
+            "ticks_per_decision": ticks,
             "adr_design": args.adr_design,
             "defense_share": args.defense_share,
             "floor_contact_penalty": args.floor_contact_penalty,
@@ -475,15 +487,20 @@ def run(args: argparse.Namespace) -> int:
                     action[:selfplay] = learner_action[: 4 * selfplay].reshape(selfplay, 4, 12)
                     action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + eval_envs, 2, 12)
                     action[best_rows, 2:] = best.act(blue(env.observation, best_rows)).reshape(versus, 2, 12)
-                    action[eval_rows, 2:] = eval_action(env.observation).reshape(eval_envs, 2, 12)
-                    next_observation, reward, done, extras = env.step(action)
+                    if frozen is None:
+                        action[eval_rows, 2:] = lagged.act(blue(env.observation, eval_rows)).reshape(eval_envs, 2, 12)
+                    next_observation, reward, done, records = env.step_held(
+                        action,
+                        ticks=ticks,
+                        tick_gamma=args.gamma,
+                        every_tick=None if frozen is None else frozen_every_tick,
+                    )
                     observation = TensorDict(
                         {"policy": learner(next_observation)}, batch_size=[learner_rows], device=device
                     )
                     row_done = learner(done[:, None].expand(num_envs, 4))
                     algorithm.process_env_step(observation, learner(reward), row_done, {})
-                    episodes = extras["episodes"]
-                    if episodes:
+                    for episodes in records:
                         batches.append(episodes)
                         adr.record(episodes)
                         gate.record(episodes)
@@ -534,7 +551,9 @@ def run(args: argparse.Namespace) -> int:
                 "timing": {
                     "rollout_seconds": rollout_seconds,
                     "update_seconds": update_seconds,
-                    "robot_steps_per_second": num_envs * 4 * args.steps_per_env / (rollout_seconds + update_seconds),
+                    # Counted in 50 Hz ticks, the physics simulated, at every --policy-hz.
+                    "robot_steps_per_second": num_envs * 4 * args.steps_per_env * ticks
+                    / (rollout_seconds + update_seconds),
                 },
             }
             metrics_file.write(json.dumps(record, sort_keys=True) + "\n")

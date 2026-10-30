@@ -64,6 +64,9 @@ from .task_limits import (
 )
 from .team_adr import NUM_ROBOTS, ROBOT_TEAM, TeamStart
 
+# Ticks per second of ``TeamSoccerEnv.step`` in the training scene (stock Go2:
+# 200 Hz physics, decimation 4).
+TICK_HZ = 50
 # Names of each robot's scene entities, in robot order (``team_env_cfg``).
 ROBOT_ASSETS = ("robot", "robot_1", "robot_2", "robot_3")
 ROBOT_PRIMS = ("Robot", "Robot_1", "Robot_2", "Robot_3")
@@ -397,6 +400,52 @@ class TeamSoccerEnv:
             self._reset_idx(done_ids)
         self.observation = self._observe()
         return self.observation, reward, done, {"episodes": episodes}
+
+    def step_held(
+        self,
+        actions: torch.Tensor,
+        *,
+        ticks: int,
+        tick_gamma: float,
+        every_tick: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[dict[str, torch.Tensor]]]:
+        """One policy decision: ``actions`` held for ``ticks`` calls of
+        ``step`` (so goals, stoppages and the floor charge are still judged
+        every tick, however slowly the policy acts).  This is how a policy
+        below the native tick rate runs; ``step`` alone is one tick.
+
+        ``every_tick(action, observation)`` runs before each tick and may
+        overwrite rows of ``action`` in place: robots that act at the tick
+        rate (a frozen 50 Hz opponent against a slower learner).
+
+        Returns the observation after the last tick, each robot's reward,
+        whether each environment finished an episode during the decision,
+        and the records of every episode finished.  The reward adds up the
+        ticks with discount ``tick_gamma`` (which must be the discount of the
+        environment's shaping), so the shaping telescopes to gamma^ticks
+        Phi(s') - Phi(s): potential-based for a PPO discounting one decision
+        by ``tick_gamma ** ticks``.  An environment that finishes an episode
+        ends its transition there: the rest of the decision's ticks start the
+        next episode with every robot standing (zero action, not the old
+        episode's action), and their rewards are not counted."""
+
+        action = actions.clone()
+        observation = self.observation
+        total = torch.zeros(self.num_envs, NUM_ROBOTS, device=self.device)
+        finished = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        records: list[dict[str, torch.Tensor]] = []
+        discount = 1.0
+        for _ in range(ticks):
+            if every_tick is not None:
+                every_tick(action, observation)
+            action[finished] = 0.0
+            observation, reward, done, extras = self.step(action)
+            total += discount * reward * (~finished)[:, None]
+            finished |= done
+            if extras["episodes"]:
+                records.append(extras["episodes"])
+            discount *= tick_gamma
+        return observation, total, finished, records
 
     def _near_ball(self) -> torch.Tensor:
         """``[N,4]`` whether each robot touches the ball, from geometry: the

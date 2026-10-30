@@ -128,6 +128,12 @@ class DirectSoccerEnvCfg(UnitreeGo2FlatEnvCfg):
         ball.physics_material.restitution = 0.02
         for name in FIELD_ASSETS:
             setattr(self.scene, name, deepcopy(getattr(field, name)))
+        # One physics material per field object, shared by every environment.
+        # PhysX allows 64K materials; a copy per environment (the spawner's
+        # default) reaches that limit just above 4096 environments, and Isaac
+        # then hangs at simulation start.
+        for name in ("ball", *FIELD_ASSETS):
+            getattr(self.scene, name).spawn.physics_material_path = f"/World/PhysicsMaterials/{name}"
         self.scene.robot_ball_contact = ContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/SoccerBall",
             history_length=self.decimation,

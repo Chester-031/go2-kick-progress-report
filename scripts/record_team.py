@@ -12,6 +12,15 @@ the first episode of each of the first ``--episodes`` environment slots
 (an unbiased sample), every link pose of the four robots and the ball pose
 at every 50 Hz tick (positions relative to the environment origin,
 quaternions w, x, y, z) and how the episode ended.
+
+For testing why robots behave as they do: ``--defenders`` changes what the
+team defending an ``adr`` start does (``parked``: holds its standing pose;
+``blind``: plays its policy with the opponent features of its observation
+zeroed, still seeing the ball and its teammate), and ``--ranges-from`` takes
+the ADR ranges from another checkpoint, so that checkpoints of different ages
+play the same starts.  With one seed the first episode of every slot starts
+the same in every condition, and mean actions make it deterministic: paired
+comparisons.
 ``scripts/replay_isaac6.py`` replays the file on the Go2 model in Isaac
 Sim 6 and ``scripts/encode_replay.py`` captions it.
 
@@ -39,6 +48,8 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=6, help="episodes kept (<= num envs)")
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--seed", type=int, default=3)
+    parser.add_argument("--defenders", choices=("policy", "parked", "blind"), default="policy")
+    parser.add_argument("--ranges-from", type=Path, help="checkpoint giving the adr ranges (default: --red)")
     parser.add_argument("--out", type=Path, required=True)
     from isaaclab.app import AppLauncher
 
@@ -57,8 +68,14 @@ def main() -> None:
     from robot_soccer.config import DIRECT_JOINT_TRAINING
     from robot_soccer.runtime import policy_module, runner_config
     from robot_soccer.shaping import PotentialShaping, ShapingWeights
-    from robot_soccer.team_adr import PARAMETERS, RED, TeamADR
-    from robot_soccer.team_env import OUTCOMES, TeamSoccerEnv
+    from robot_soccer.config import POLICY_OBSERVATION_DIM
+    from robot_soccer.team_adr import PARAMETERS, RED, ROBOT_TEAM, TeamADR
+    from robot_soccer.team_env import (
+        OUTCOMES,
+        SINGLE_ROBOT_OPPONENT_COLUMNS,
+        TEAM_OBSERVATION_DIM,
+        TeamSoccerEnv,
+    )
     from robot_soccer.team_env_cfg import team_soccer_env_cfg
 
     if args.starts == "field":
@@ -68,7 +85,8 @@ def main() -> None:
         # Every slot a self-play slot on the checkpoint's ranges (set before
         # the environment draws its first starts).
         adr = TeamADR(num_envs=args.num_envs, num_versus_best_envs=0, seed=args.seed, lead_stages=())
-        saved_ranges = torch.load(args.red, map_location="cpu", weights_only=True)["adr_state"]["ranges"]
+        ranges_path = args.ranges_from or args.red
+        saved_ranges = torch.load(ranges_path, map_location="cpu", weights_only=True)["adr_state"]["ranges"]
         for parameter, (low, high) in zip(PARAMETERS, saved_ranges):
             adr.set_range(parameter.name, low, high)
     scene = ManagerBasedRLEnv(
@@ -100,6 +118,9 @@ def main() -> None:
         policy.load_state_dict(torch.load(path, map_location=env.device, weights_only=True)["model_state_dict"])
         policy.eval()
     origins = env.origins
+    robot_team = torch.tensor(ROBOT_TEAM, device=env.device)
+    # The 2v2 observation ends with 2 + 2 features of the other opponent.
+    other_opponent_columns = slice(POLICY_OBSERVATION_DIM + 4, TEAM_OBSERVATION_DIM)
 
     saved: dict[str, np.ndarray] = {}
     index = []
@@ -122,13 +143,25 @@ def main() -> None:
             for slot in range(args.num_envs):
                 for name, value in snapshot.items():
                     trace[slot][name].append(value[slot])
+            attacking_now = env.reset_tags["advantaged_team"]
+            defending = (attacking_now[:, None] >= 0) & (robot_team[None, :] != attacking_now[:, None])
+            observation = env.observation
+            if args.defenders == "blind":
+                observation = observation.clone()
+                hidden = torch.ones_like(observation, dtype=torch.bool)
+                hidden[...] = False
+                hidden[..., SINGLE_ROBOT_OPPONENT_COLUMNS] = True
+                hidden[..., other_opponent_columns] = True
+                observation[hidden & defending[..., None]] = 0.0
             action = torch.cat(
                 (
-                    red.act_inference(pack(env.observation[:, :2])).reshape(args.num_envs, 2, 12),
-                    blue.act_inference(pack(env.observation[:, 2:])).reshape(args.num_envs, 2, 12),
+                    red.act_inference(pack(observation[:, :2])).reshape(args.num_envs, 2, 12),
+                    blue.act_inference(pack(observation[:, 2:])).reshape(args.num_envs, 2, 12),
                 ),
                 dim=1,
             )
+            if args.defenders == "parked":
+                action[defending] = 0.0
             _, _, done, extras = env.step(action)
             for row, slot in enumerate(torch.nonzero(done).flatten().tolist()):
                 if slot < args.episodes and not first_done[slot]:
@@ -154,6 +187,9 @@ def main() -> None:
                                     "boundary": "draw (ball out)", "timeout": "draw (time up)"}[outcome],
                         "seconds": seconds,
                         "red_goal_side": int(red_sides[slot]),
+                        "attacking_team": attacking,
+                        "lead_robot": int(extras["episodes"]["lead_robot"][row]),
+                        "knob_values": knobs,
                         "caption": [
                             f"2v2: red = {args.red_label}, blue = {args.blue_label}; "
                             f"red attacks the {'right' if red_sides[slot] > 0 else 'left'} goal",

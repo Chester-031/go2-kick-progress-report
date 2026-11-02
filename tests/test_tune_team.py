@@ -84,6 +84,43 @@ class FixedMinibatchTest(unittest.TestCase):
             self.assertLessEqual(rows * steps_per_env / count, 500000, steps_per_env)
 
 
+class RobotContactKnobTest(unittest.TestCase):
+    """The tuner chooses the robot contact penalty, including none at all."""
+
+    def test_the_baseline_has_no_penalty_like_the_trainer_defaults(self) -> None:
+        defaults = team_train._parser().parse_args(["--output-dir", "o"])
+        params = tune.suggest(optuna.trial.FixedTrial(tune.BASELINE_TRIALS[0]))
+        self.assertEqual(params["robot_contact_penalty"], defaults.robot_contact_penalty)
+        self.assertEqual(params["robot_contact_penalty_per_second"], defaults.robot_contact_penalty_per_second)
+        self.assertEqual(params["robot_contact_penalty"], 0.0)
+
+    def test_off_trials_do_not_draw_the_scales(self) -> None:
+        study = optuna.create_study()
+        trial = study.ask()
+        while tune.suggest(trial)["robot_contact_penalty"] != 0.0:
+            trial = study.ask()
+        self.assertNotIn("robot_contact_penalty", trial.params)
+        self.assertNotIn("robot_contact_penalty_per_second", trial.params)
+
+    def test_on_trials_reach_team_train_as_flags(self) -> None:
+        chosen = dict(tune.BASELINE_TRIALS[0], robot_contact_on=True, robot_contact_penalty=0.1,
+                      robot_contact_penalty_per_second=0.03)
+        params = tune.suggest(optuna.trial.FixedTrial(chosen))
+        arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
+                                         budget_steps=500_000_000, num_envs=4096, minibatch_samples=73728,
+                                         output=Path("out"))
+        parsed = team_train._parser().parse_args(arguments)
+        self.assertEqual((parsed.robot_contact_penalty, parsed.robot_contact_penalty_per_second), (0.1, 0.03))
+
+    def test_contact_shares_are_pooled_over_the_last_fifth(self) -> None:
+        def contact(iteration: int, teammate: float, opponent: float) -> dict:
+            selfplay = {"episodes": 10, "teammate_contact_share": teammate, "opponent_contact_share": opponent}
+            return {"iteration": iteration, "summary": {"selfplay": selfplay}}
+
+        records = [contact(i, 0.9, 0.9) for i in range(1, 81)] + [contact(i, 0.1, 0.2) for i in range(81, 101)]
+        self.assertEqual(tune.contact_shares(records), {"teammate_contact_share": 0.1, "opponent_contact_share": 0.2})
+
+
 class ScoreTest(unittest.TestCase):
     def test_score_pools_each_difficulty_over_the_last_fifth(self) -> None:
         records = [record(i, {"0.25": (10, 0.0), "0.5": (10, 0.0), "1": (10, 0.0)}) for i in range(1, 81)]

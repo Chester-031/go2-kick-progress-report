@@ -26,7 +26,10 @@ the end of the episode, so without goals nothing pays for moving).
 Searched (``suggest``): the discount gamma (also the shaping discount),
 GAE lambda, learning rate
 with its adaptive target KL, steps per env per iteration, epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
-anneal power (0 = constant).  The first trial is the current defaults
+anneal power (0 = constant), and the robot contact penalty: whether there is
+one, then its charge per touch and per second (pilot10's 1 + 1/s stalled the
+score, so 1 is the top of the range).  The floor penalty stays at the trainer's
+default.  The first trial is the current defaults
 (``BASELINE_TRIALS``).  The control (position or velocity) is fixed per
 study.
 
@@ -34,7 +37,8 @@ Score (``score``): the learner's match score (win 1, draw 0.5, loss 0)
 against the frozen single-robot checkpoint of the control in the evaluation
 slots, per fixed difficulty (0.25, 0.5, 1: the same starts for every design
 and trial) pooled over the last fifth of the run's iterations, then
-averaged over the difficulties.
+averaged over the difficulties.  How often robots touch teammates and opponents
+does not count toward it; each trial records both shares (``contact_shares``).
 
     python scripts/tune_team.py --storage study/journal.log --study-name go2-team-position \\
         --control position --opponent frozen/position_it16800.pt --trials 24 \\
@@ -74,13 +78,16 @@ _BASELINE = {
     "past_kl_coef": 0.1,
     "magnet_kl_base": 0.05,
     "magnet_kl_power": 0.3,
+    "robot_contact_on": False,
 }
 BASELINE_TRIALS = (_BASELINE,)
 
 
 def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
-    """The trial's settings (``team_train`` flag names)."""
+    """The trial's settings (``team_train`` flag names).  A trial without a
+    robot contact penalty does not draw its two scales."""
 
+    contact_on = trial.suggest_categorical("robot_contact_on", [False, True])
     return {
         "adr_design": "shared",
         # Searched as 1 - gamma on a log scale: 0.99 .. 0.999.
@@ -94,6 +101,12 @@ def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
         "past_kl_coef": trial.suggest_float("past_kl_coef", 0.003, 1.0, log=True),
         "magnet_kl_base": trial.suggest_float("magnet_kl_base", 0.003, 0.5, log=True),
         "magnet_kl_power": trial.suggest_float("magnet_kl_power", 0.0, 0.5),
+        "robot_contact_penalty": (
+            trial.suggest_float("robot_contact_penalty", 0.01, 1.0, log=True) if contact_on else 0.0
+        ),
+        "robot_contact_penalty_per_second": (
+            trial.suggest_float("robot_contact_penalty_per_second", 0.01, 1.0, log=True) if contact_on else 0.0
+        ),
     }
 
 
@@ -160,6 +173,19 @@ def score(records: list[dict[str, Any]], fraction: float = 0.2) -> float:
     return sum(scores) / len(scores) if scores else 0.0
 
 
+def contact_shares(records: list[dict[str, Any]], fraction: float = 0.2) -> dict[str, float]:
+    """Share of a robot's time touching a teammate and an opponent in
+    self-play, pooled by episodes over the last ``fraction`` of ``records``."""
+
+    window = records[-max(1, int(round(fraction * len(records)))):]
+    parts = [part for part in (record.get("summary", {}).get("selfplay") for record in window) if part]
+    episodes = sum(part["episodes"] for part in parts)
+    return {
+        name: sum(part["episodes"] * part[name] for part in parts) / episodes if episodes else 0.0
+        for name in ("teammate_contact_share", "opponent_contact_share")
+    }
+
+
 def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
     params = suggest(trial)
     output = args.out_dir / f"trial_{trial.number:03d}"
@@ -199,6 +225,8 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
                 pruned = True
                 break
     records = reader.update()
+    for name, share in contact_shares(records).items():
+        trial.set_user_attr(name, share)
     if pruned:
         print(f"[tune] trial {trial.number} pruned at {score(records):.3f}", flush=True)
         args.study.tell(trial, state=optuna.trial.TrialState.PRUNED)

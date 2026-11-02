@@ -41,8 +41,7 @@ class SearchSpaceTest(unittest.TestCase):
         baseline = dict(tune.BASELINE_TRIALS[0], steps_per_env=48)
         params = tune.suggest(optuna.trial.FixedTrial(baseline))
         arguments = tune.train_arguments(params, control="velocity", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=4096, minibatch_samples=73728,
-                                         output=Path("out"))
+                                         budget_steps=500_000_000, num_envs=4096, output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
         self.assertEqual((parsed.control, parsed.adr_design), ("velocity", "shared"))
         self.assertEqual(parsed.eval_checkpoint, Path("frozen.pt"))
@@ -51,19 +50,19 @@ class SearchSpaceTest(unittest.TestCase):
         self.assertAlmostEqual(parsed.magnet_kl_power, params["magnet_kl_power"])
 
 
-class FixedMinibatchTest(unittest.TestCase):
-    """The minibatch size is fixed at what fits in GPU memory; how many
-    minibatches a rollout splits into follows from the rollout's length."""
+class MinibatchCountTest(unittest.TestCase):
+    """How many minibatches a rollout splits into follows from the trial's
+    minibatch size and the rollout's length."""
 
     @staticmethod
     def minibatches(steps_per_env: int, num_envs: int = 65536, minibatch_samples: int = 589824) -> int:
-        params = tune.suggest(optuna.trial.FixedTrial(dict(tune.BASELINE_TRIALS[0], steps_per_env=steps_per_env)))
+        chosen = dict(tune.BASELINE_TRIALS[0], steps_per_env=steps_per_env, minibatch_samples=minibatch_samples)
+        params = tune.suggest(optuna.trial.FixedTrial(chosen), max_minibatch_samples=589824)
         arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=num_envs,
-                                         minibatch_samples=minibatch_samples, output=Path("out"))
+                                         budget_steps=500_000_000, num_envs=num_envs, output=Path("out"))
         return team_train._parser().parse_args(arguments).num_mini_batches
 
-    def test_minibatches_are_not_searched(self) -> None:
+    def test_the_count_is_not_searched_directly(self) -> None:
         params = tune.suggest(optuna.trial.FixedTrial(tune.BASELINE_TRIALS[0]))
         self.assertNotIn("num_mini_batches", params)
         self.assertNotIn("num_mini_batches", tune.BASELINE_TRIALS[0])
@@ -97,6 +96,32 @@ class ExponentSamplingTest(unittest.TestCase):
         self.assertTrue(distributions["num_learning_epochs"].log)
 
 
+class SearchedMinibatchTest(unittest.TestCase):
+    """The environment count is fixed at the most that fits; the minibatch
+    size is searched by exponent up to the most that fits in backprop."""
+
+    def test_minibatch_size_is_searched_on_a_log_scale_up_to_the_memory_limit(self) -> None:
+        trial = optuna.create_study().ask()
+        tune.suggest(trial, max_minibatch_samples=442368)
+        distribution = trial.distributions["minibatch_samples"]
+        self.assertTrue(distribution.log)
+        self.assertEqual((distribution.low, distribution.high), (16384, 442368))
+
+    def test_the_baseline_uses_pilot9s_minibatch(self) -> None:
+        """pilot9: 4096 environments, 24 steps, 4 minibatches (3 rows per environment)."""
+
+        params = tune.suggest(optuna.trial.FixedTrial(tune.BASELINE_TRIALS[0]), max_minibatch_samples=442368)
+        self.assertEqual(params["minibatch_samples"], 3 * 4096 * 24 // 4)
+
+    def test_the_searched_size_sets_the_minibatch_count(self) -> None:
+        chosen = dict(tune.BASELINE_TRIALS[0], minibatch_samples=147456)
+        params = tune.suggest(optuna.trial.FixedTrial(chosen), max_minibatch_samples=442368)
+        arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
+                                         budget_steps=500_000_000, num_envs=49152, output=Path("out"))
+        parsed = team_train._parser().parse_args(arguments)
+        self.assertEqual(parsed.num_mini_batches, 3 * 49152 * 24 // 147456)
+
+
 class RobotContactKnobTest(unittest.TestCase):
     """The tuner chooses the robot contact penalty, including none at all."""
 
@@ -120,8 +145,7 @@ class RobotContactKnobTest(unittest.TestCase):
                       robot_contact_penalty_per_second=0.03)
         params = tune.suggest(optuna.trial.FixedTrial(chosen))
         arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=4096, minibatch_samples=73728,
-                                         output=Path("out"))
+                                         budget_steps=500_000_000, num_envs=4096, output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
         self.assertEqual((parsed.robot_contact_penalty, parsed.robot_contact_penalty_per_second), (0.1, 0.03))
 

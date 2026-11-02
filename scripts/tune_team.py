@@ -10,11 +10,14 @@ trials.  Every trial gets the same number of environment steps
 (``--budget-steps``, sized from the pilots so that the score has flattened
 by then), so settings with longer rollouts get fewer PPO iterations.
 
-Two things are fixed for the whole study, at what fits on the GPU: the number
-of environments (``--num-envs``) and the minibatch size
-(``--minibatch-samples``, the largest that survives backprop next to the
-physics buffers).  How many minibatches a rollout splits into follows from the
-rollout's length (``minibatch_count``).
+The number of environments is fixed for the whole study at the most that
+fits on the GPU (``--num-envs``).  The minibatch size is searched, by
+exponent, up to the most that survives backprop next to the physics buffers
+(``--max-minibatch-samples``): at the most that fits, too few PPO updates
+happen in a trial's budget (the first study's baseline scored 0.28 where 16384
+environments with 74k minibatches reached 0.45).  How many minibatches a
+rollout splits into follows from that size and the rollout's length
+(``minibatch_count``).
 
 Every trial uses the ``shared`` design (every robot from the robot-ball
 range).  The ``ball`` design (arm B: ball-only ADR, robots anywhere) was a
@@ -25,7 +28,8 @@ the end of the episode, so without goals nothing pays for moving).
 
 Searched (``suggest``): the discount gamma (also the shaping discount),
 GAE lambda, learning rate
-with its adaptive target KL, steps per env per iteration, epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
+with its adaptive target KL, steps per env per iteration, the minibatch size,
+epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
 anneal power (0 = constant), and the robot contact penalty: whether there is
 one, then its charge per touch and per second (pilot10's 1 + 1/s stalled the
 score, so 1 is the top of the range).  The floor penalty stays at the trainer's
@@ -73,6 +77,8 @@ _BASELINE = {
     "learning_rate": 1.13e-3,
     "desired_kl": 0.0104,
     "steps_per_env": 24,
+    # pilot9's: 4096 environments x 3 learner rows x 24 steps in 4 minibatches.
+    "minibatch_samples": 73728,
     "num_learning_epochs": 4,
     "clip_param": 0.171,
     "past_kl_coef": 0.1,
@@ -83,9 +89,16 @@ _BASELINE = {
 BASELINE_TRIALS = (_BASELINE,)
 
 
-def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
-    """The trial's settings (``team_train`` flag names).  A trial without a
-    robot contact penalty does not draw its two scales."""
+# The largest minibatch that fits next to 49152 environments on an A100 80GB
+# at the longest rollout (go2-throughput-20261030 fit tests).
+MINIBATCH_LIMIT = 442368
+
+
+def suggest(trial: optuna.trial.BaseTrial, max_minibatch_samples: int = MINIBATCH_LIMIT) -> dict[str, Any]:
+    """The trial's settings (``team_train`` flag names, plus
+    ``minibatch_samples``, which ``train_arguments`` turns into a minibatch
+    count).  A trial without a robot contact penalty does not draw its two
+    scales."""
 
     contact_on = trial.suggest_categorical("robot_contact_on", [False, True])
     return {
@@ -97,6 +110,7 @@ def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
         "learning_rate": trial.suggest_float("learning_rate", 1.0e-4, 3.0e-3, log=True),
         "desired_kl": trial.suggest_float("desired_kl", 0.003, 0.03, log=True),
         "steps_per_env": trial.suggest_categorical("steps_per_env", [6, 12, 24, 48]),
+        "minibatch_samples": trial.suggest_int("minibatch_samples", 16384, max_minibatch_samples, log=True),
         "num_learning_epochs": trial.suggest_int("num_learning_epochs", 2, 16, log=True),
         "clip_param": trial.suggest_float("clip_param", 0.1, 0.3),
         "past_kl_coef": trial.suggest_float("past_kl_coef", 0.003, 1.0, log=True),
@@ -130,12 +144,12 @@ def train_arguments(
     opponent: Path,
     budget_steps: int,
     num_envs: int,
-    minibatch_samples: int,
     output: Path,
 ) -> list[str]:
     """``robot_soccer.team_train`` arguments for one trial: ``budget_steps``
-    environment steps at the study's fixed environment count and minibatch
-    size, checkpoints every 100 iterations and at the end."""
+    environment steps at the study's fixed environment count, minibatches of
+    at most the trial's ``minibatch_samples``, checkpoints every 100
+    iterations and at the end."""
 
     iterations = math.ceil(budget_steps / (num_envs * params["steps_per_env"]))
     arguments = [
@@ -147,9 +161,11 @@ def train_arguments(
         "--checkpoint-interval", "100",
         "--num-mini-batches",
         str(minibatch_count(num_envs=num_envs, steps_per_env=params["steps_per_env"],
-                            minibatch_samples=minibatch_samples)),
+                            minibatch_samples=params["minibatch_samples"])),
     ]
     for name, value in params.items():
+        if name == "minibatch_samples":
+            continue
         arguments += ["--" + name.replace("_", "-"), str(value)]
     return arguments
 
@@ -188,12 +204,12 @@ def contact_shares(records: list[dict[str, Any]], fraction: float = 0.2) -> dict
 
 
 def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
-    params = suggest(trial)
+    params = suggest(trial, args.max_minibatch_samples)
     output = args.out_dir / f"trial_{trial.number:03d}"
     command = [
         args.python, "-m", "robot_soccer.team_train", "--headless", "--device", "cuda:0",
         *train_arguments(params, control=args.control, opponent=args.opponent, budget_steps=args.budget_steps,
-                         num_envs=args.num_envs, minibatch_samples=args.minibatch_samples, output=output),
+                         num_envs=args.num_envs, output=output),
     ]
     trial.set_user_attr("output", str(output))
     trial.set_user_attr("params", params)
@@ -249,8 +265,8 @@ def main() -> None:
     parser.add_argument("--trials", type=int, default=24)
     parser.add_argument("--budget-steps", type=int, required=True, help="environment steps per trial")
     parser.add_argument("--num-envs", type=int, required=True, help="fixed for the study: what fits on the GPU")
-    parser.add_argument("--minibatch-samples", type=int, required=True,
-                        help="largest minibatch; fixed for the study: what fits on the GPU during backprop")
+    parser.add_argument("--max-minibatch-samples", type=int, default=MINIBATCH_LIMIT,
+                        help="top of the searched minibatch size: what fits on the GPU during backprop")
     parser.add_argument("--startup-seconds", type=float, default=2400.0, help="stop a trial with no iteration by then")
     parser.add_argument("--python", required=True, help="the Isaac Lab python that runs robot_soccer.team_train")
     parser.add_argument("--out-dir", type=Path, required=True)

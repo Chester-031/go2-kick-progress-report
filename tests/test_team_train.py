@@ -76,6 +76,11 @@ class SummaryTest(unittest.TestCase):
             # Half of the 1 s episode on the floor after one touchdown; never in the other.
             "floor_seconds": torch.tensor([[0.5] * 4, [0.0] * 4]),
             "floor_touchdowns": torch.tensor([[1] * 4, [0] * 4]),
+            # Touching a teammate for half of the 1 s episode, an opponent
+            # for all of the 2 s one; two touches per robot in all.
+            "teammate_contact_seconds": torch.tensor([[0.5] * 4, [0.0] * 4]),
+            "opponent_contact_seconds": torch.tensor([[0.0] * 4, [2.0] * 4]),
+            "robot_touches": torch.tensor([[1] * 4, [1] * 4]),
         }
 
         part = summarize(episodes, step_dt=0.02)["selfplay"]
@@ -86,6 +91,9 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(part["motion_cost_per_second"], 0.5)
         self.assertAlmostEqual(part["floor_share"], 0.25)
         self.assertAlmostEqual(part["floor_touchdowns_per_robot"], 0.5)
+        self.assertAlmostEqual(part["teammate_contact_share"], 0.25)
+        self.assertAlmostEqual(part["opponent_contact_share"], 0.5)
+        self.assertAlmostEqual(part["robot_touches_per_robot"], 1.0)
 
     def test_splits_defense_episodes_and_speeds_by_role(self) -> None:
         from robot_soccer.team_adr import BLUE, DEFENSE, PROBE, RED, SELFPLAY
@@ -113,6 +121,9 @@ class SummaryTest(unittest.TestCase):
             "motion_cost": torch.zeros(5, 4),
             "floor_seconds": torch.zeros(5, 4),
             "floor_touchdowns": torch.zeros(5, 4, dtype=torch.long),
+            "teammate_contact_seconds": torch.zeros(5, 4),
+            "opponent_contact_seconds": torch.zeros(5, 4),
+            "robot_touches": torch.zeros(5, 4, dtype=torch.long),
             # 1 s episodes, so travel is speed.
             "travel_m": torch.tensor(
                 [

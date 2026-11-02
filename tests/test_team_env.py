@@ -138,5 +138,74 @@ class FloorContactTest(unittest.TestCase):
         torch.testing.assert_close(episodes["floor_seconds"][0], torch.tensor([0.0, 0.0, 0.0, 4 * scenes[0].step_dt]))
 
 
+
+class RobotContactTest(unittest.TestCase):
+    """Both robots of a contact are charged, teammates and opponents alike:
+    once per touch and then for every step they stay in touch."""
+
+    @staticmethod
+    def pair(touch: float = 1.0, per_second: float = 2.0) -> tuple[list[FakeTeamScene], list[TeamSoccerEnv]]:
+        """Two identical environments (same starts) with the penalty on."""
+
+        scenes, envs = [], []
+        for _ in range(2):
+            scene = FakeTeamScene(num_envs=2)
+            envs.append(
+                TeamSoccerEnv(
+                    scene=scene,
+                    reset_sampler=TeamADR(num_envs=2, num_versus_best_envs=0, seed=5),
+                    shaping=PotentialShaping(ShapingWeights(), gamma=0.99),
+                    robot_contact_penalty=touch,
+                    robot_contact_penalty_per_second=per_second,
+                )
+            )
+            scenes.append(scene)
+        return scenes, envs
+
+    @staticmethod
+    def bring_link_near(scene: FakeTeamScene, mover: int, target: int, gap_m: float) -> None:
+        """Put one link of robot ``mover`` ``gap_m`` from robot ``target``'s base in env 0."""
+
+        target_base = scene.robots[target].data.body_pos_w[0, 0]
+        scene.robots[mover].data.body_pos_w[0, 3] = target_base + torch.tensor([gap_m, 0.0, 0.0])
+
+    def test_both_robots_pay_once_per_touch_then_every_step(self) -> None:
+        scenes, envs = self.pair()
+        self.bring_link_near(scenes[1], mover=0, target=3, gap_m=0.1)  # opponents
+        differences = []
+        for _ in range(3):
+            rewards = [env.step(STAND)[1] for env in envs]
+            differences.append(rewards[1][0] - rewards[0][0])
+        step = 2.0 * scenes[0].step_dt
+        torch.testing.assert_close(differences[0], torch.tensor([-1.0 - step, 0.0, 0.0, -1.0 - step]))
+        torch.testing.assert_close(differences[1], torch.tensor([-step, 0.0, 0.0, -step]))
+        torch.testing.assert_close(differences[2], torch.tensor([-step, 0.0, 0.0, -step]))
+
+    def test_teammates_pay_too(self) -> None:
+        scenes, envs = self.pair()
+        self.bring_link_near(scenes[1], mover=2, target=3, gap_m=0.1)
+        rewards = [env.step(STAND)[1] for env in envs]
+        step = 2.0 * scenes[0].step_dt
+        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([0.0, 0.0, -1.0 - step, -1.0 - step]))
+
+    def test_a_near_miss_is_free(self) -> None:
+        scenes, envs = self.pair()
+        self.bring_link_near(scenes[1], mover=0, target=3, gap_m=0.2)
+        rewards = [env.step(STAND)[1] for env in envs]
+        torch.testing.assert_close(rewards[1][0], rewards[0][0])
+
+    def test_episodes_record_contact_by_kind_of_robot(self) -> None:
+        scenes, envs = self.pair()
+        self.bring_link_near(scenes[0], mover=0, target=1, gap_m=0.1)  # teammates
+        self.bring_link_near(scenes[0], mover=2, target=1, gap_m=-0.1)  # opponents, clear of robot 0
+        for _ in range(3):
+            envs[0].step(STAND)
+        shoot_at_red_goal(scenes[0], envs[0], 0)
+        episodes = envs[0].step(STAND)[3]["episodes"]
+        seconds = 4 * scenes[0].step_dt
+        self.assertEqual(episodes["robot_touches"][0].tolist(), [1, 1, 1, 0])
+        torch.testing.assert_close(episodes["teammate_contact_seconds"][0], torch.tensor([seconds, seconds, 0.0, 0.0]))
+        torch.testing.assert_close(episodes["opponent_contact_seconds"][0], torch.tensor([0.0, seconds, seconds, 0.0]))
+
 if __name__ == "__main__":
     unittest.main()

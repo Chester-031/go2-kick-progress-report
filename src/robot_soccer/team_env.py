@@ -30,7 +30,10 @@ feet on the floor (``floor_contact_penalty`` once per touchdown, then
 penalties robots spent about half the match on their backs, and with them
 they moved kneeling on their rear shins.  Being on the floor is judged
 from geometry (``TeamSoccerEnv._on_floor``): the scene has no floor contact
-sensor on every link.
+sensor on every link.  Touching another robot, teammate or opponent, can be
+charged the same way, to both robots (``robot_contact_penalty`` once per
+touch, then ``robot_contact_penalty_per_second``; both 0 by default), again
+from geometry (``TeamSoccerEnv._touching``).
 
 Each robot's observation (``TEAM_OBSERVATION_DIM``) is the single-robot
 70-D observation (``observations.build_entity_observation``: 48-D stock
@@ -45,6 +48,7 @@ ids being reset; its tags come back in the finished-episode records
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any, Callable
 
@@ -100,6 +104,10 @@ FLOOR_LINK_HEIGHT_M = {
     "Head_upper": 0.06,
     "Head_lower": 0.04,
 }
+# Two robots touch when link origins of theirs are this close: a Go2 link
+# reaches about 0.05-0.1 m from its origin, and the 0.8 m between robots at
+# the start leaves them clear of this.
+ROBOT_CONTACT_M = 0.15
 # Stock Go2 regularizer weights (per second; times the 0.02 s step), used
 # only for the logged motion cost.
 TORQUE_WEIGHT = 2.0e-4
@@ -121,11 +129,16 @@ class TeamSoccerEnv:
         geometry: FieldGeometry = FieldGeometry(),
         floor_contact_penalty: float = 0.0,
         floor_contact_penalty_per_second: float = 0.0,
+        robot_contact_penalty: float = 0.0,
+        robot_contact_penalty_per_second: float = 0.0,
     ) -> None:
         """``floor_contact_penalty``: reward taken from a robot each time a
         part other than its feet touches down on the floor;
         ``floor_contact_penalty_per_second``: taken per second while one
-        stays there (``_on_floor``).  Both 0 by default (no charge)."""
+        stays there (``_on_floor``).  ``robot_contact_penalty`` and
+        ``robot_contact_penalty_per_second``: the same for touching another
+        robot, charged to both (``_touching``).  All 0 by default (no
+        charge)."""
 
         self.scene = scene
         self.device = torch.device(scene.device)
@@ -139,6 +152,8 @@ class TeamSoccerEnv:
         self.step_dt = float(scene.step_dt)
         self.floor_contact_penalty = float(floor_contact_penalty)
         self.floor_contact_penalty_per_second = float(floor_contact_penalty_per_second)
+        self.robot_contact_penalty = float(robot_contact_penalty)
+        self.robot_contact_penalty_per_second = float(robot_contact_penalty_per_second)
         # Per body (robot order): the height its origin counts as on the
         # floor below; feet never (-inf).
         self.floor_link_height = torch.tensor(
@@ -170,6 +185,10 @@ class TeamSoccerEnv:
         self.on_floor = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
         self.floor_touchdowns = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
         self.floor_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
+        self.touching = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+        self.robot_touches = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
+        self.teammate_contact_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
+        self.opponent_contact_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
         # How far each robot's base has walked this episode (statue robots: 0).
         self.travel = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.reset_tags: dict[str, torch.Tensor] = {}
@@ -248,6 +267,10 @@ class TeamSoccerEnv:
         self.on_floor[ids] = False
         self.floor_touchdowns[ids] = 0
         self.floor_seconds[ids] = 0.0
+        self.touching[ids] = False
+        self.robot_touches[ids] = 0
+        self.teammate_contact_seconds[ids] = 0.0
+        self.opponent_contact_seconds[ids] = 0.0
         self.travel[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
@@ -364,7 +387,18 @@ class TeamSoccerEnv:
             self.floor_contact_penalty * touchdown.float()
             + self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()
         )
-        reward = goal_reward + shaping - floor_charge
+        touching_teammate, touching_opponent = self._touching()
+        touching = touching_teammate | touching_opponent
+        touch = touching & ~self.touching
+        self.touching = touching
+        self.robot_touches += touch.long()
+        self.teammate_contact_seconds += self.step_dt * touching_teammate.float()
+        self.opponent_contact_seconds += self.step_dt * touching_opponent.float()
+        contact_charge = (
+            self.robot_contact_penalty * touch.float()
+            + self.robot_contact_penalty_per_second * self.step_dt * touching.float()
+        )
+        reward = goal_reward + shaping - floor_charge - contact_charge
         if not bool(torch.isfinite(reward).all()):
             raise RuntimeError("non-finite reward")
         self.shaping_return += shaping
@@ -390,6 +424,9 @@ class TeamSoccerEnv:
                 "motion_cost": self.motion_cost[done_ids],
                 "floor_touchdowns": self.floor_touchdowns[done_ids],
                 "floor_seconds": self.floor_seconds[done_ids],
+                "robot_touches": self.robot_touches[done_ids],
+                "teammate_contact_seconds": self.teammate_contact_seconds[done_ids],
+                "opponent_contact_seconds": self.opponent_contact_seconds[done_ids],
                 "travel_m": self.travel[done_ids],
                 **{name: value[done_ids] for name, value in self.reset_tags.items()},
             }
@@ -426,6 +463,22 @@ class TeamSoccerEnv:
         low = (height - self.origins[:, None, None, 2] < self.floor_link_height).any(dim=2)
         up_z = torch.stack([-robot.data.projected_gravity_b[:, 2] for robot in self.robots], dim=1)
         return low | (up_z < FLOOR_TILT_UP_Z)
+
+    def _touching(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """``[N,4]`` whether each robot touches its teammate, and whether it
+        touches an opponent, from geometry: any of their link origins within
+        ``ROBOT_CONTACT_M``.  The scene's base contact sensors cannot say
+        what a base hit, and see no other link."""
+
+        positions = [robot.data.body_pos_w for robot in self.robots]
+        teammate = torch.zeros(self.num_envs, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+        opponent = torch.zeros_like(teammate)
+        for first, second in itertools.combinations(range(NUM_ROBOTS), 2):
+            close = torch.cdist(positions[first], positions[second]).amin(dim=(1, 2)) < ROBOT_CONTACT_M
+            kind = teammate if ROBOT_TEAM[first] == ROBOT_TEAM[second] else opponent
+            kind[:, first] |= close
+            kind[:, second] |= close
+        return teammate, opponent
 
     def _motion_cost(self) -> torch.Tensor:
         """``[N,4]`` what the stock Go2 motion regularizers would have

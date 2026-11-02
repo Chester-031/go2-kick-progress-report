@@ -123,6 +123,18 @@ def _parser() -> argparse.ArgumentParser:
         default=1.0,
         help="reward taken per second while a robot has a part other than its feet on the floor",
     )
+    parser.add_argument(
+        "--robot-contact-penalty",
+        type=float,
+        default=0.0,
+        help="reward taken from both robots each time two robots, teammates or opponents, start touching (team_env)",
+    )
+    parser.add_argument(
+        "--robot-contact-penalty-per-second",
+        type=float,
+        default=0.0,
+        help="reward taken per second from each robot while it touches another robot",
+    )
     parser.add_argument("--adr-buffer-size", type=int, default=64)
     parser.add_argument("--adr-low-threshold", type=float, default=0.2)
     parser.add_argument("--adr-high-threshold", type=float, default=0.4)
@@ -216,6 +228,11 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
         # floor, and how often per episode one touched down (both charged).
         part["floor_share"] = float((episodes["floor_seconds"][rows] / seconds).mean())
         part["floor_touchdowns_per_robot"] = float(episodes["floor_touchdowns"][rows].float().mean())
+        # Share of each robot's time touching its teammate and touching an
+        # opponent, and how often per episode it started touching anyone.
+        part["teammate_contact_share"] = float((episodes["teammate_contact_seconds"][rows] / seconds).mean())
+        part["opponent_contact_share"] = float((episodes["opponent_contact_seconds"][rows] / seconds).mean())
+        part["robot_touches_per_robot"] = float(episodes["robot_touches"][rows].float().mean())
         if index == SELFPLAY:
             # Attack episodes (an ADR start) and defense episodes (the same,
             # with the defenders near goal) are reported apart.
@@ -321,6 +338,8 @@ def run(args: argparse.Namespace) -> int:
         shaping=PotentialShaping(ShapingWeights(), gamma=settings.gamma),
         floor_contact_penalty=args.floor_contact_penalty,
         floor_contact_penalty_per_second=args.floor_contact_penalty_per_second,
+        robot_contact_penalty=args.robot_contact_penalty,
+        robot_contact_penalty_per_second=args.robot_contact_penalty_per_second,
     )
     device = env.device
     best_rows = slice(selfplay, selfplay + versus)
@@ -432,6 +451,8 @@ def run(args: argparse.Namespace) -> int:
             "defense_share": args.defense_share,
             "floor_contact_penalty": args.floor_contact_penalty,
             "floor_contact_penalty_per_second": args.floor_contact_penalty_per_second,
+            "robot_contact_penalty": args.robot_contact_penalty,
+            "robot_contact_penalty_per_second": args.robot_contact_penalty_per_second,
             "eval_reference": (
                 f"learner {args.eval_lag_iterations} iterations earlier"
                 if frozen is None
@@ -555,6 +576,8 @@ def run(args: argparse.Namespace) -> int:
                 f"probe_success={summary.get('probe', {}).get('success', float('nan')):.3f} "
                 f"slowest_speed={summary.get('selfplay', {}).get('slowest_robot_speed', float('nan')):.2f} "
                 f"floor_share={summary.get('selfplay', {}).get('floor_share', float('nan')):.2f} "
+                f"mate_touch={summary.get('selfplay', {}).get('teammate_contact_share', float('nan')):.2f} "
+                f"opp_touch={summary.get('selfplay', {}).get('opponent_contact_share', float('nan')):.2f} "
                 f"defense_success={summary.get('selfplay', {}).get('defense_probe_success', float('nan')):.3f} "
                 f"eval={score(record['eval']['window_score'])} "
                 f"generation={gate.generation} best_window={score(record['gate']['window_score'])} "

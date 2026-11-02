@@ -8,7 +8,13 @@ Lab process from scratch, reports the score as the run goes so the median
 pruner can stop weak trials, and repeats until the study has ``--trials``
 trials.  Every trial gets the same number of environment steps
 (``--budget-steps``, sized from the pilots so that the score has flattened
-by then), so settings with bigger batches get fewer, larger PPO updates.
+by then), so settings with longer rollouts get fewer PPO iterations.
+
+Two things are fixed for the whole study, at what fits on the GPU: the number
+of environments (``--num-envs``) and the minibatch size
+(``--minibatch-samples``, the largest that survives backprop next to the
+physics buffers).  How many minibatches a rollout splits into follows from the
+rollout's length (``minibatch_count``).
 
 Every trial uses the ``shared`` design (every robot from the robot-ball
 range).  The ``ball`` design (arm B: ball-only ADR, robots anywhere) was a
@@ -19,8 +25,7 @@ the end of the episode, so without goals nothing pays for moving).
 
 Searched (``suggest``): the discount gamma (also the shaping discount),
 GAE lambda, learning rate
-with its adaptive target KL, steps per env per iteration, minibatches,
-epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
+with its adaptive target KL, steps per env per iteration, epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
 anneal power (0 = constant).  The first trial is the current defaults
 (``BASELINE_TRIALS``).  The control (position or velocity) is fixed per
 study.
@@ -64,7 +69,6 @@ _BASELINE = {
     "learning_rate": 1.13e-3,
     "desired_kl": 0.0104,
     "steps_per_env": 24,
-    "num_mini_batches": 4,
     "num_learning_epochs": 4,
     "clip_param": 0.171,
     "past_kl_coef": 0.1,
@@ -84,9 +88,8 @@ def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
         "lam": trial.suggest_float("lam", 0.9, 0.99),
         "learning_rate": trial.suggest_float("learning_rate", 1.0e-4, 3.0e-3, log=True),
         "desired_kl": trial.suggest_float("desired_kl", 0.003, 0.03, log=True),
-        "steps_per_env": trial.suggest_categorical("steps_per_env", [16, 24, 32, 48]),
-        "num_mini_batches": trial.suggest_categorical("num_mini_batches", [2, 4, 8]),
-        "num_learning_epochs": trial.suggest_int("num_learning_epochs", 2, 8),
+        "steps_per_env": trial.suggest_categorical("steps_per_env", [6, 12, 24, 48]),
+        "num_learning_epochs": trial.suggest_int("num_learning_epochs", 2, 16),
         "clip_param": trial.suggest_float("clip_param", 0.1, 0.3),
         "past_kl_coef": trial.suggest_float("past_kl_coef", 0.003, 1.0, log=True),
         "magnet_kl_base": trial.suggest_float("magnet_kl_base", 0.003, 0.5, log=True),
@@ -94,11 +97,31 @@ def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
     }
 
 
+def minibatch_count(*, num_envs: int, steps_per_env: int, minibatch_samples: int) -> int:
+    """How many minibatches split a rollout into pieces of at most
+    ``minibatch_samples``: the fewest that divide the learner's rows, as
+    ``team_train`` requires.  The learner plays all four robots in the half of
+    the environments that are self-play and two robots in the rest (the
+    default split of slots): 3 rows per environment on average."""
+
+    rows = 3 * num_envs
+    fewest = math.ceil(rows * steps_per_env / minibatch_samples)
+    return next(count for count in range(fewest, rows + 1) if rows % count == 0)
+
+
 def train_arguments(
-    params: dict[str, Any], *, control: str, opponent: Path, budget_steps: int, num_envs: int, output: Path
+    params: dict[str, Any],
+    *,
+    control: str,
+    opponent: Path,
+    budget_steps: int,
+    num_envs: int,
+    minibatch_samples: int,
+    output: Path,
 ) -> list[str]:
     """``robot_soccer.team_train`` arguments for one trial: ``budget_steps``
-    environment steps, checkpoints every 500 iterations and at the end."""
+    environment steps at the study's fixed environment count and minibatch
+    size, checkpoints every 100 iterations and at the end."""
 
     iterations = math.ceil(budget_steps / (num_envs * params["steps_per_env"]))
     arguments = [
@@ -107,7 +130,10 @@ def train_arguments(
         "--eval-checkpoint", str(opponent),
         "--num-envs", str(num_envs),
         "--iterations", str(iterations),
-        "--checkpoint-interval", "500",
+        "--checkpoint-interval", "100",
+        "--num-mini-batches",
+        str(minibatch_count(num_envs=num_envs, steps_per_env=params["steps_per_env"],
+                            minibatch_samples=minibatch_samples)),
     ]
     for name, value in params.items():
         arguments += ["--" + name.replace("_", "-"), str(value)]
@@ -140,7 +166,7 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
     command = [
         args.python, "-m", "robot_soccer.team_train", "--headless", "--device", "cuda:0",
         *train_arguments(params, control=args.control, opponent=args.opponent, budget_steps=args.budget_steps,
-                         num_envs=args.num_envs, output=output),
+                         num_envs=args.num_envs, minibatch_samples=args.minibatch_samples, output=output),
     ]
     trial.set_user_attr("output", str(output))
     trial.set_user_attr("params", params)
@@ -155,10 +181,16 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
         reader = MetricsReader(output / "metrics.jsonl")
         steps_per_iteration = args.num_envs * params["steps_per_env"]
         pruned = False
+        started = time.monotonic()
         while process.poll() is None:
             time.sleep(args.poll_seconds)
             records = reader.update()
             if not records:
+                # Isaac sometimes hangs at startup: give up on this launch.
+                if time.monotonic() - started > args.startup_seconds:
+                    print(f"[tune] trial {trial.number}: no iteration after {args.startup_seconds} s", flush=True)
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=120)
                 continue
             trial.report(score(records), int(records[-1]["iteration"] * steps_per_iteration / 1.0e6))
             if trial.should_prune():
@@ -187,7 +219,10 @@ def main() -> None:
     parser.add_argument("--opponent", type=Path, required=True, help="frozen single-robot checkpoint of the control")
     parser.add_argument("--trials", type=int, default=24)
     parser.add_argument("--budget-steps", type=int, required=True, help="environment steps per trial")
-    parser.add_argument("--num-envs", type=int, default=4096)
+    parser.add_argument("--num-envs", type=int, required=True, help="fixed for the study: what fits on the GPU")
+    parser.add_argument("--minibatch-samples", type=int, required=True,
+                        help="largest minibatch; fixed for the study: what fits on the GPU during backprop")
+    parser.add_argument("--startup-seconds", type=float, default=2400.0, help="stop a trial with no iteration by then")
     parser.add_argument("--python", required=True, help="the Isaac Lab python that runs robot_soccer.team_train")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--poll-seconds", type=float, default=120.0)

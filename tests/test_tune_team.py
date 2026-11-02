@@ -32,22 +32,56 @@ class SearchSpaceTest(unittest.TestCase):
         for baseline in tune.BASELINE_TRIALS:
             params = tune.suggest(optuna.trial.FixedTrial(baseline))
             self.assertEqual(params["adr_design"], defaults.adr_design)
-            for name in ("lam", "learning_rate", "desired_kl", "num_learning_epochs", "num_mini_batches",
+            for name in ("lam", "learning_rate", "desired_kl", "num_learning_epochs",
                          "clip_param", "past_kl_coef", "magnet_kl_base", "magnet_kl_power", "steps_per_env"):
                 self.assertAlmostEqual(params[name], getattr(defaults, name), msg=name)
             self.assertAlmostEqual(params["gamma"], defaults.gamma)
 
     def test_a_trial_becomes_arguments_team_train_accepts(self) -> None:
-        baseline = dict(tune.BASELINE_TRIALS[0], steps_per_env=32)
+        baseline = dict(tune.BASELINE_TRIALS[0], steps_per_env=48)
         params = tune.suggest(optuna.trial.FixedTrial(baseline))
         arguments = tune.train_arguments(params, control="velocity", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=4096, output=Path("out"))
+                                         budget_steps=500_000_000, num_envs=4096, minibatch_samples=73728,
+                                         output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
         self.assertEqual((parsed.control, parsed.adr_design), ("velocity", "shared"))
         self.assertEqual(parsed.eval_checkpoint, Path("frozen.pt"))
-        # 500M environment steps at 4096 envs x 32 steps per iteration.
-        self.assertEqual(parsed.iterations, 3815)
+        # 500M environment steps at 4096 envs x 48 steps per iteration.
+        self.assertEqual(parsed.iterations, 2544)
         self.assertAlmostEqual(parsed.magnet_kl_power, params["magnet_kl_power"])
+
+
+class FixedMinibatchTest(unittest.TestCase):
+    """The minibatch size is fixed at what fits in GPU memory; how many
+    minibatches a rollout splits into follows from the rollout's length."""
+
+    @staticmethod
+    def minibatches(steps_per_env: int, num_envs: int = 65536, minibatch_samples: int = 589824) -> int:
+        params = tune.suggest(optuna.trial.FixedTrial(dict(tune.BASELINE_TRIALS[0], steps_per_env=steps_per_env)))
+        arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
+                                         budget_steps=500_000_000, num_envs=num_envs,
+                                         minibatch_samples=minibatch_samples, output=Path("out"))
+        return team_train._parser().parse_args(arguments).num_mini_batches
+
+    def test_minibatches_are_not_searched(self) -> None:
+        params = tune.suggest(optuna.trial.FixedTrial(tune.BASELINE_TRIALS[0]))
+        self.assertNotIn("num_mini_batches", params)
+        self.assertNotIn("num_mini_batches", tune.BASELINE_TRIALS[0])
+
+    def test_a_rollout_that_divides_evenly_hits_the_size_exactly(self) -> None:
+        self.assertEqual(self.minibatches(24), 8)
+        self.assertEqual(self.minibatches(48), 16)
+
+    def test_never_exceeds_the_size_that_fits_and_divides_the_learner_rows(self) -> None:
+        """team_train requires the minibatches to divide the learner rows
+        (three quarters of the robots' rows: 3 per environment on average)."""
+
+        rows = 3 * 65536
+        for steps_per_env in (6, 12, 24, 48):
+            # 500000 goes into no rollout evenly.
+            count = self.minibatches(steps_per_env, minibatch_samples=500000)
+            self.assertEqual(rows % count, 0, steps_per_env)
+            self.assertLessEqual(rows * steps_per_env / count, 500000, steps_per_env)
 
 
 class ScoreTest(unittest.TestCase):

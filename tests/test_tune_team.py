@@ -84,6 +84,19 @@ class FixedMinibatchTest(unittest.TestCase):
             self.assertLessEqual(rows * steps_per_env / count, 500000, steps_per_env)
 
 
+class ExponentSamplingTest(unittest.TestCase):
+    """Knobs spanning orders of magnitude are sampled by exponent."""
+
+    def test_lam_and_epochs_are_searched_on_a_log_scale(self) -> None:
+        trial = optuna.create_study().ask()
+        tune.suggest(trial)
+        distributions = trial.distributions
+        self.assertNotIn("lam", distributions)
+        self.assertTrue(distributions["one_minus_lam"].log)
+        self.assertEqual((distributions["one_minus_lam"].low, distributions["one_minus_lam"].high), (0.01, 0.1))
+        self.assertTrue(distributions["num_learning_epochs"].log)
+
+
 class RobotContactKnobTest(unittest.TestCase):
     """The tuner chooses the robot contact penalty, including none at all."""
 

@@ -69,7 +69,7 @@ DIFFICULTIES = ("0.25", "0.5", "1")
 # single-robot study plus the paper's KL weights).
 _BASELINE = {
     "one_minus_gamma": 1.0 - 0.9968,
-    "lam": 0.955,
+    "one_minus_lam": 1.0 - 0.955,
     "learning_rate": 1.13e-3,
     "desired_kl": 0.0104,
     "steps_per_env": 24,
@@ -92,11 +92,12 @@ def suggest(trial: optuna.trial.BaseTrial) -> dict[str, Any]:
         "adr_design": "shared",
         # Searched as 1 - gamma on a log scale: 0.99 .. 0.999.
         "gamma": 1.0 - trial.suggest_float("one_minus_gamma", 1.0e-3, 1.0e-2, log=True),
-        "lam": trial.suggest_float("lam", 0.9, 0.99),
+        # Searched as 1 - lambda on a log scale: 0.9 .. 0.99.
+        "lam": 1.0 - trial.suggest_float("one_minus_lam", 0.01, 0.1, log=True),
         "learning_rate": trial.suggest_float("learning_rate", 1.0e-4, 3.0e-3, log=True),
         "desired_kl": trial.suggest_float("desired_kl", 0.003, 0.03, log=True),
         "steps_per_env": trial.suggest_categorical("steps_per_env", [6, 12, 24, 48]),
-        "num_learning_epochs": trial.suggest_int("num_learning_epochs", 2, 16),
+        "num_learning_epochs": trial.suggest_int("num_learning_epochs", 2, 16, log=True),
         "clip_param": trial.suggest_float("clip_param", 0.1, 0.3),
         "past_kl_coef": trial.suggest_float("past_kl_coef", 0.003, 1.0, log=True),
         "magnet_kl_base": trial.suggest_float("magnet_kl_base", 0.003, 0.5, log=True),

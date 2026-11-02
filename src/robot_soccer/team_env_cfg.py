@@ -38,6 +38,8 @@ from .team_env import CONTACT_SENSORS, OBSERVATION_GROUPS, ROBOT_ASSETS, ROBOT_P
 # Where each robot spawns before the first reset moves it (apart, so that
 # nothing overlaps when physics starts).
 SPAWN_XY = ((-1.5, 1.0), (-1.5, -1.0), (1.5, 1.0), (1.5, -1.0))
+# Room for contact patches, per environment (``team_soccer_env_cfg``).
+PATCHES_PER_ENV = 80
 # Stock observation terms that read the robot asset.
 _ASSET_TERMS = ("base_lin_vel", "base_ang_vel", "projected_gravity", "joint_pos", "joint_vel")
 
@@ -97,6 +99,9 @@ def team_soccer_env_cfg(*, control: str, num_envs: int, seed: int, device: str) 
 
     cfg = TeamSoccerEnvCfg(control=control)
     cfg.scene.num_envs = int(num_envs)
+    # 32768 environments overflowed the fixed buffer at about 49 patches per
+    # environment within minutes of random play; a patch overflow drops contacts.
+    cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, PATCHES_PER_ENV * int(num_envs))
     cfg.seed = int(seed)
     cfg.sim.device = device
     return cfg

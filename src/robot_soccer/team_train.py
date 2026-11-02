@@ -496,6 +496,7 @@ def run(args: argparse.Namespace) -> int:
         temporary.replace(path)
 
     observation = TensorDict({"policy": learner(env.observation)}, batch_size=[learner_rows], device=device)
+    previous_robot_positions: torch.Tensor | None = None
     try:
         for iteration in range(first_iteration, args.iterations + 1):
             algorithm.magnet_coef = magnet_coefficient(iteration, args.magnet_kl_base, args.magnet_kl_power)
@@ -527,6 +528,14 @@ def run(args: argparse.Namespace) -> int:
                         gate.record(episodes)
                         evaluation.record(episodes)
             rollout_seconds = time.perf_counter() - started
+            # A PhysX failure (out of GPU memory: "Scene state is corrupted")
+            # does not raise; the scene just stops updating and training goes
+            # on with frozen data.  No robot anywhere moving over a whole
+            # rollout only happens then.
+            robot_positions = torch.stack([robot.data.root_pos_w for robot in env.robots])
+            if previous_robot_positions is not None and torch.equal(robot_positions, previous_robot_positions):
+                raise RuntimeError("no robot moved during the rollout: the physics stopped (PhysX failure?)")
+            previous_robot_positions = robot_positions.clone()
             update_started = time.perf_counter()
             with torch.no_grad():
                 algorithm.compute_returns(observation)

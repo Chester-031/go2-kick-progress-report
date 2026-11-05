@@ -43,6 +43,12 @@ slots, per fixed difficulty (0.25, 0.5, 1: the same starts for every design
 and trial) pooled over the last fifth of the run's iterations, then
 averaged over the difficulties.  How often robots touch teammates and opponents
 does not count toward it; each trial records both shares (``contact_shares``).
+With ``--max-contact-share`` a trial whose two shares add up to more than
+the limit is infeasible (an Optuna constraint, ``record_contact``): the
+sampler steers away from it and the study's best trial is the best one
+within the limit, so the contact penalty's size is left to the tuner.  The
+median pruner then spares a trial that is within the limit so far, since
+it compares scores alone.
 
     python scripts/tune_team.py --storage study/journal.log --study-name go2-team-position \\
         --control position --opponent frozen/position_it16800.pt --trials 24 \\
@@ -203,6 +209,21 @@ def contact_shares(records: list[dict[str, Any]], fraction: float = 0.2) -> dict
     }
 
 
+def record_contact(trial: optuna.trial.Trial, records: list[dict[str, Any]], max_contact_share: float | None) -> None:
+    """Store the trial's self-play contact shares (``contact_shares``) as
+    user attributes and, given a limit, its Optuna constraint
+    ``contact_share``: teammate plus opponent share minus
+    ``max_contact_share`` (feasible at or below 0).  Call before ``tell``;
+    unlike ``score``, this never changes the trial's value, only whether it
+    can be the best."""
+
+    shares = contact_shares(records)
+    for name, share in shares.items():
+        trial.set_user_attr(name, share)
+    if max_contact_share is not None:
+        trial.set_constraint("contact_share", sum(shares.values()) - max_contact_share)
+
+
 def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
     params = suggest(trial, args.max_minibatch_samples)
     output = args.out_dir / f"trial_{trial.number:03d}"
@@ -236,14 +257,20 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
                     process.wait(timeout=120)
                 continue
             trial.report(score(records), int(records[-1]["iteration"] * steps_per_iteration / 1.0e6))
-            if trial.should_prune():
+            # The median pruner ranks scores alone, and trials over the
+            # contact limit tend to score higher: a trial within the limit so
+            # far is never pruned.
+            within_limit = (
+                args.max_contact_share is not None
+                and sum(contact_shares(records).values()) <= args.max_contact_share
+            )
+            if trial.should_prune() and not within_limit:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=120)
                 pruned = True
                 break
     records = reader.update()
-    for name, share in contact_shares(records).items():
-        trial.set_user_attr(name, share)
+    record_contact(trial, records, args.max_contact_share)
     if pruned:
         print(f"[tune] trial {trial.number} pruned at {score(records):.3f}", flush=True)
         args.study.tell(trial, state=optuna.trial.TrialState.PRUNED)
@@ -267,6 +294,8 @@ def main() -> None:
     parser.add_argument("--num-envs", type=int, required=True, help="fixed for the study: what fits on the GPU")
     parser.add_argument("--max-minibatch-samples", type=int, default=MINIBATCH_LIMIT,
                         help="top of the searched minibatch size: what fits on the GPU during backprop")
+    parser.add_argument("--max-contact-share", type=float,
+                        help="feasible trials keep teammate + opponent contact share of self-play time at or below this")
     parser.add_argument("--startup-seconds", type=float, default=2400.0, help="stop a trial with no iteration by then")
     parser.add_argument("--python", required=True, help="the Isaac Lab python that runs robot_soccer.team_train")
     parser.add_argument("--out-dir", type=Path, required=True)

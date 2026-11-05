@@ -158,6 +158,37 @@ class RobotContactKnobTest(unittest.TestCase):
         self.assertEqual(tune.contact_shares(records), {"teammate_contact_share": 0.1, "opponent_contact_share": 0.2})
 
 
+class ContactLimitTest(unittest.TestCase):
+    """With a contact limit, a trial whose robots touch each other more than
+    the limit (teammate plus opponent share of self-play time) is
+    infeasible: the study's best trial is the best one within the limit."""
+
+    @staticmethod
+    def contact(teammate: float, opponent: float) -> list[dict]:
+        selfplay = {"episodes": 10, "teammate_contact_share": teammate, "opponent_contact_share": opponent}
+        return [{"iteration": i, "summary": {"selfplay": selfplay}} for i in range(1, 11)]
+
+    def finished_study(self, max_contact_share: float | None) -> optuna.Study:
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        study = optuna.create_study(direction="maximize")
+        for value, (teammate, opponent) in ((0.5, (0.10, 0.15)), (0.4, (0.01, 0.02))):
+            trial = study.ask()
+            tune.record_contact(trial, self.contact(teammate, opponent), max_contact_share)
+            study.tell(trial, value)
+        return study
+
+    def test_the_best_trial_keeps_within_the_limit(self) -> None:
+        study = self.finished_study(0.05)
+        self.assertEqual(study.best_trial.value, 0.4)
+        self.assertAlmostEqual(study.trials[0].constraints["contact_share"], 0.25 - 0.05)
+        self.assertAlmostEqual(study.best_trial.user_attrs["opponent_contact_share"], 0.02)
+
+    def test_without_a_limit_contact_is_only_recorded(self) -> None:
+        study = self.finished_study(None)
+        self.assertEqual(study.best_trial.value, 0.5)
+        self.assertAlmostEqual(study.best_trial.user_attrs["teammate_contact_share"], 0.10)
+
+
 class ScoreTest(unittest.TestCase):
     def test_score_pools_each_difficulty_over_the_last_fifth(self) -> None:
         records = [record(i, {"0.25": (10, 0.0), "0.5": (10, 0.0), "1": (10, 0.0)}) for i in range(1, 81)]

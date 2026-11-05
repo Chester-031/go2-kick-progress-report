@@ -11,7 +11,10 @@ ball), the starts its self-play training episodes use.  Saves, for
 the first episode of each of the first ``--episodes`` environment slots
 (an unbiased sample), every link pose of the four robots and the ball pose
 at every 50 Hz tick (positions relative to the environment origin,
-quaternions w, x, y, z) and how the episode ended.
+quaternions w, x, y, z), the contact force on every link from the step
+that led to that state (``link_forces``, newtons, world frame, the
+strongest physics substep: ``TeamSoccerEnv.link_contact_forces``; zero at
+an episode's first tick) and how the episode ended.
 
 For testing why robots behave as they do: ``--defenders`` changes what the
 team defending an ``adr`` start does (``parked``: holds its standing pose;
@@ -125,7 +128,7 @@ def main() -> None:
     saved: dict[str, np.ndarray] = {}
     index = []
     trace: list[dict[str, list[np.ndarray]]] = [
-        {"bodies": [], "body_quats": [], "ball": [], "ball_quat": []} for _ in range(args.num_envs)
+        {"bodies": [], "body_quats": [], "link_forces": [], "ball": [], "ball_quat": []} for _ in range(args.num_envs)
     ]
     first_done = [False] * args.num_envs
     with torch.inference_mode():
@@ -136,6 +139,7 @@ def main() -> None:
             snapshot = {
                 "bodies": bodies.cpu().numpy(),
                 "body_quats": body_quats.cpu().numpy(),
+                "link_forces": env.link_contact_forces().cpu().numpy(),
                 "ball": (env.ball.data.root_pos_w - origins).cpu().numpy(),
                 "ball_quat": env.ball.data.root_quat_w.cpu().numpy(),
             }

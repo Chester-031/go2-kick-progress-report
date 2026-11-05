@@ -62,9 +62,14 @@ class _Body:
         del position, velocity, env_ids
 
 
-class _BaseContacts:
+class _LinkContacts:
+    """A robot's unfiltered contact sensor over all its links, listing them
+    in its own (sorted) order like Isaac Lab's, not the robot's; 4 substeps
+    of history."""
+
     def __init__(self, num_envs: int) -> None:
-        self.data = SimpleNamespace(net_forces_w_history=torch.zeros(num_envs, 3, 1, 3))
+        self.body_names = sorted(ROBOT_BODY_NAMES)
+        self.data = SimpleNamespace(net_forces_w_history=torch.zeros(num_envs, 4, len(self.body_names), 3))
 
     def reset(self, env_ids: Any = None) -> None:
         self.data.net_forces_w_history[_rows(env_ids, self.data.net_forces_w_history.shape[0])] = 0.0
@@ -91,7 +96,7 @@ class FakeTeamScene:
         for index, name in enumerate(("robot", "robot_1", "robot_2", "robot_3")):
             entries[name] = self.robots[index]
         for name in ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3"):
-            entries[name] = _BaseContacts(num_envs)
+            entries[name] = _LinkContacts(num_envs)
         self.scene = _SceneEntries(entries, origins)
         self.observation_manager = SimpleNamespace(compute=self._observations)
         self.action_manager = SimpleNamespace(action=torch.zeros(num_envs, 48), prev_action=torch.zeros(num_envs, 48))
@@ -121,6 +126,13 @@ class FakeTeamScene:
         origin = self.scene.env_origins[env]
         self.ball.data.root_pos_w[env, :2] = origin[:2] + torch.tensor(xy)
         self.ball.data.root_lin_vel_w[env, :2] = torch.tensor(velocity_xy)
+
+    def push_link(self, env: int, robot: int, link: str, force: tuple[float, float, float]) -> None:
+        """Make robot ``robot``'s ``link`` in env ``env`` feel ``force``
+        (newtons, world frame) in one substep of every later step."""
+
+        sensor = self.scene[("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")[robot]]
+        sensor.data.net_forces_w_history[env, 1, sensor.body_names.index(link)] = torch.tensor(force)
 
     def robot_xy(self) -> torch.Tensor:
         """``[N,4,2]`` env-local robot positions."""

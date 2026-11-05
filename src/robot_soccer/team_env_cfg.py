@@ -11,7 +11,10 @@ Each robot has
   ``[N, 48]`` actions, 12 per robot in robot order;
 - its own copy of the stock 48-D proprioceptive observation group
   (``policy``, ``robot_1``, ...), noise included, with its own last action;
-- a contact sensor on its base (falls).
+- a contact sensor on every one of its links, unfiltered (net force per
+  link over the step's ``decimation`` physics substeps): the base's is the
+  fall signal, the rest let ``team_env`` tell robot-robot touches from
+  physics.
 
 There is no ball contact sensor: the single-robot scene's sensor on the
 ball, filtered by every robot body (76 filters per environment with four
@@ -72,7 +75,11 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
             setattr(
                 self.scene,
                 sensor,
-                ContactSensorCfg(prim_path=f"{{ENV_REGEX_NS}}/{prim}/base", history_length=3, update_period=self.sim.dt),
+                ContactSensorCfg(
+                    prim_path=f"{{ENV_REGEX_NS}}/{prim}/.*",
+                    history_length=self.decimation,
+                    update_period=self.sim.dt,
+                ),
             )
             if index:
                 setattr(self.actions, action, base_action.replace(asset_name=asset))

@@ -148,10 +148,17 @@ class TeamSoccerEnv:
         self.num_envs = int(scene.num_envs)
         self.robots = [scene.scene[name] for name in ROBOT_ASSETS]
         self.ball = scene.scene["ball"]
-        self.base_contacts = [scene.scene[name] for name in CONTACT_SENSORS]
+        self.link_contacts = [scene.scene[name] for name in CONTACT_SENSORS]
         for robot in self.robots:
             if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
                 raise RuntimeError(f"robot bodies changed: {robot.body_names}")
+        # The sensors list links in their own order: each sensor's column of
+        # every link, in robot body order.
+        self.contact_columns = [
+            torch.tensor([list(sensor.body_names).index(name) for name in robot.body_names], device=self.device)
+            for sensor, robot in zip(self.link_contacts, self.robots)
+        ]
+        self.base_link = list(self.robots[0].body_names).index("base")
         self.step_dt = float(scene.step_dt)
         self.floor_contact_penalty = float(floor_contact_penalty)
         self.floor_contact_penalty_per_second = float(floor_contact_penalty_per_second)
@@ -277,7 +284,7 @@ class TeamSoccerEnv:
         self.travel[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
-        for sensor in self.base_contacts:
+        for sensor in self.link_contacts:
             sensor.reset(ids)
 
     # ------------------------------------------------------------ observation
@@ -352,14 +359,8 @@ class TeamSoccerEnv:
         ball_xy = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
         self.touched |= self._near_ball()
         self.travel += torch.linalg.vector_norm(after_robot["xy"] - before_robot["xy"], dim=-1)
-        base_force = torch.stack(
-            [
-                torch.linalg.vector_norm(sensor.data.net_forces_w_history[:, :, 0], dim=-1).amax(dim=1)
-                for sensor in self.base_contacts
-            ],
-            dim=1,
-        )
-        down = base_force > BASE_FALL_FORCE_THRESHOLD_N
+        link_forces = self.link_contact_forces()
+        down = torch.linalg.vector_norm(link_forces[:, :, self.base_link], dim=-1) > BASE_FALL_FORCE_THRESHOLD_N
         self.falls += (down & ~self.down).long()
         self.down = down
 
@@ -483,6 +484,22 @@ class TeamSoccerEnv:
                 records.append(extras["episodes"])
             discount *= tick_gamma
         return observation, total, finished, records
+
+    def link_contact_forces(self) -> torch.Tensor:
+        """``[N,4,L,3]`` the net contact force (world frame, newtons) on each
+        link of each robot, links in robot body order: of the physics
+        substeps of the last step, the one where that link's force was
+        largest.  Net means summed over everything the link touches (floor,
+        ball, robots), so it says that a link was hit, not by what; callers
+        tell those apart from geometry.  Zero right after a reset.  Public
+        for recordings (``scripts/record_team.py``)."""
+
+        forces = []
+        for sensor, columns in zip(self.link_contacts, self.contact_columns):
+            history = sensor.data.net_forces_w_history[:, :, columns]
+            strongest = torch.linalg.vector_norm(history, dim=-1).argmax(dim=1)
+            forces.append(torch.gather(history, 1, strongest[:, None, :, None].expand(-1, 1, -1, 3))[:, 0])
+        return torch.stack(forces, dim=1)
 
     def _near_ball(self) -> torch.Tensor:
         """``[N,4]`` whether each robot touches the ball, from geometry: the

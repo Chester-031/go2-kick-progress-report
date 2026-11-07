@@ -9,7 +9,7 @@ import torch
 
 from robot_soccer.shaping import PotentialShaping, ShapingWeights
 from robot_soccer.team_adr import TeamADR
-from robot_soccer.team_env import TeamSoccerEnv
+from robot_soccer.team_env import ROBOT_CONTACT_SENSORS, TeamSoccerEnv
 from robot_soccer.task_limits import GOAL_CENTER_X_M
 from tests.fake_team_scene import FakeTeamScene
 
@@ -264,6 +264,14 @@ class RobotContactTest(unittest.TestCase):
         self.assertEqual(episodes["robot_touches"][0].tolist(), [1, 1, 1, 0])
         torch.testing.assert_close(episodes["teammate_contact_seconds"][0], torch.tensor([seconds, seconds, 0.0, 0.0]))
         torch.testing.assert_close(episodes["opponent_contact_seconds"][0], torch.tensor([0.0, seconds, seconds, 0.0]))
+
+    def test_each_pair_of_robots_is_sensed_once(self) -> None:
+        """The contact force between two robots is equal and opposite, so
+        only each pair's lower-numbered robot carries sensors, filtered
+        against the later robots' links: half the filter pairs, which cost
+        PhysX startup and step time at scale."""
+
+        self.assertEqual([len(row) for row in ROBOT_CONTACT_SENSORS], [19, 19, 19, 0])
 
     def test_robot_contact_forces_name_the_pair(self) -> None:
         """For recordings: the largest force between each two robots."""

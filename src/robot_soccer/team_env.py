@@ -83,11 +83,16 @@ OBSERVATION_GROUPS = ("policy", "robot_1", "robot_2", "robot_3")
 CONTACT_SENSORS = ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")
 # Robot-robot contact sensors (``team_env_cfg``), one per robot link, rows by
 # robot and columns in ROBOT_BODY_NAMES order: each is filtered against every
-# link of the other three robots (PhysX filters one sensor body against many
-# bodies, not several against several), the other robots in robot order and
-# each one's links in ROBOT_BODY_NAMES order.
+# link of the later robots (PhysX filters one sensor body against many
+# bodies, not several against several), those robots in robot order and each
+# one's links in ROBOT_BODY_NAMES order.  The force between two robots is
+# equal and opposite, so each pair is sensed once, from its lower-numbered
+# robot, and the last robot has none: half the filter pairs, which cost
+# PhysX startup and step time (at 8192 environments, sensing every pair from
+# both sides took 12.6 min to start against 7.0 for once and 0.8 for none).
 ROBOT_CONTACT_SENSORS = tuple(
-    tuple(f"robot_contact_{robot}_{link}" for link in ROBOT_BODY_NAMES) for robot in range(NUM_ROBOTS)
+    tuple(f"robot_contact_{robot}_{link}" for link in ROBOT_BODY_NAMES) if robot < NUM_ROBOTS - 1 else ()
+    for robot in range(NUM_ROBOTS)
 )
 TEAM_EXTRA_FEATURES = 8
 TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
@@ -568,11 +573,13 @@ class TeamSoccerEnv:
         links = len(ROBOT_BODY_NAMES)
         forces = torch.zeros(self.num_envs, NUM_ROBOTS, NUM_ROBOTS, device=self.device)
         for robot, row in enumerate(self.robot_contacts):
+            if not row:
+                continue
+            later = list(range(robot + 1, NUM_ROBOTS))
             matrix = torch.stack([sensor.data.force_matrix_w[:, 0] for sensor in row], dim=1)
-            strongest = torch.linalg.vector_norm(matrix, dim=-1).view(self.num_envs, links, NUM_ROBOTS - 1, links)
-            others = [other for other in range(NUM_ROBOTS) if other != robot]
-            forces[:, robot, others] = strongest.amax(dim=(1, 3))
-        return torch.maximum(forces, forces.transpose(1, 2))
+            strongest = torch.linalg.vector_norm(matrix, dim=-1).view(self.num_envs, links, len(later), links)
+            forces[:, robot, later] = strongest.amax(dim=(1, 3))
+        return forces + forces.transpose(1, 2)
 
     def _touching(self) -> tuple[torch.Tensor, torch.Tensor]:
         """``[N,4]`` whether each robot touches its teammate, and whether it

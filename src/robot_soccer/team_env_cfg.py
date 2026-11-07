@@ -14,12 +14,13 @@ Each robot has
 - a contact sensor on every one of its links, unfiltered (net force per
   link over the step's ``decimation`` physics substeps): the base's is the
   fall signal;
-- one more contact sensor per link (``team_env.ROBOT_CONTACT_SENSORS``),
-  filtered against every link of the other three robots: the contact force
-  between that link and each of theirs, read at the step's last physics
-  substep, so ``team_env`` knows which robots touch.  PhysX filters one
-  sensor body against many bodies, not several against several, hence one
-  sensor per link (76 per environment).
+- except the last robot, one more contact sensor per link
+  (``team_env.ROBOT_CONTACT_SENSORS``), filtered against every link of the
+  later robots: the contact force between that link and each of theirs,
+  read at the step's last physics substep, so ``team_env`` knows which
+  robots touch (each pair once: the force is equal and opposite).  PhysX
+  filters one sensor body against many bodies, not several against
+  several, hence one sensor per link (57 per environment).
 
 There is no ball contact sensor: the single-robot scene's sensor on the
 ball, filtered by every robot body (76 filters per environment with four
@@ -88,7 +89,7 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
                     update_period=self.sim.dt,
                 ),
             )
-            others = [other for other in ROBOT_PRIMS if other != prim]
+            later = ROBOT_PRIMS[index + 1 :]
             for link, name in zip(ROBOT_BODY_NAMES, ROBOT_CONTACT_SENSORS[index]):
                 setattr(
                     self.scene,
@@ -96,7 +97,9 @@ class TeamSoccerEnvCfg(DirectSoccerEnvCfg):
                     ContactSensorCfg(
                         prim_path=f"{{ENV_REGEX_NS}}/{prim}/{link}",
                         filter_prim_paths_expr=[
-                            f"{{ENV_REGEX_NS}}/{other}/{other_link}" for other in others for other_link in ROBOT_BODY_NAMES
+                            f"{{ENV_REGEX_NS}}/{other}/{other_link}"
+                            for other in later
+                            for other_link in ROBOT_BODY_NAMES
                         ],
                     ),
                 )

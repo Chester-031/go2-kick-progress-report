@@ -142,8 +142,9 @@ class FloorContactTest(unittest.TestCase):
 class RobotContactTest(unittest.TestCase):
     """Both robots of a contact are charged, teammates and opponents alike:
     once per touch and then for every step they stay in touch.  A contact is
-    a link feeling a contact force that the floor or the ball cannot explain
-    while another robot is within reach of it: closeness alone is not one."""
+    physics saying that a link of one robot pushes on a link of another (the
+    filtered robot-robot contact sensors), whichever links they are: neither
+    closeness nor a contact force from the floor or the ball is one."""
 
     @staticmethod
     def pair(touch: float = 1.0, per_second: float = 2.0) -> tuple[list[FakeTeamScene], list[TeamSoccerEnv]]:
@@ -166,23 +167,14 @@ class RobotContactTest(unittest.TestCase):
 
     @staticmethod
     def bring_link_near(scene: FakeTeamScene, mover: int, target: int, gap_m: float) -> None:
-        """Put one link of robot ``mover`` ``gap_m`` from robot ``target``'s base in env 0."""
+        """Put robot ``mover``'s Head_upper ``gap_m`` from robot ``target``'s base in env 0."""
 
         target_base = scene.robots[target].data.body_pos_w[0, 0]
         scene.robots[mover].data.body_pos_w[0, 3] = target_base + torch.tensor([gap_m, 0.0, 0.0])
 
-    @classmethod
-    def touch(cls, scene: FakeTeamScene, mover: int, target: int, gap_m: float) -> None:
-        """``bring_link_near``, with the link (``Head_upper``) and the
-        target's base pushing on each other: 30 N, equal and opposite."""
-
-        cls.bring_link_near(scene, mover, target, gap_m)
-        scene.push_link(0, mover, "Head_upper", (30.0, 0.0, 0.0))
-        scene.push_link(0, target, "base", (-30.0, 0.0, 0.0))
-
     def test_both_robots_pay_once_per_touch_then_every_step(self) -> None:
         scenes, envs = self.pair()
-        self.touch(scenes[1], mover=0, target=3, gap_m=0.1)  # opponents
+        scenes[1].press(0, 0, "Head_upper", 3, "base", 30.0)  # opponents
         differences = []
         for _ in range(3):
             rewards = [env.step(STAND)[1] for env in envs]
@@ -194,55 +186,41 @@ class RobotContactTest(unittest.TestCase):
 
     def test_teammates_pay_too(self) -> None:
         scenes, envs = self.pair()
-        self.touch(scenes[1], mover=2, target=3, gap_m=0.1)
+        scenes[1].press(0, 2, "Head_upper", 3, "base", 30.0)
         rewards = [env.step(STAND)[1] for env in envs]
         step = 2.0 * scenes[0].step_dt
         torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([0.0, 0.0, -1.0 - step, -1.0 - step]))
 
-    def test_bodies_pressed_together_count_with_their_link_origins_apart(self) -> None:
-        """Two links whose surfaces touch can have origins 0.2 m or more
-        apart (each reaches about 0.1 m from its origin)."""
+    def test_any_links_count_feet_and_far_apart_origins_included(self) -> None:
+        """Stepping on another robot is touching it, however far apart the
+        two links' origins are."""
 
         scenes, envs = self.pair()
-        self.touch(scenes[1], mover=0, target=3, gap_m=0.25)
+        scenes[1].press(0, 0, "FL_foot", 2, "base", 5.0)
         rewards = [env.step(STAND)[1] for env in envs]
         step = 2.0 * scenes[0].step_dt
-        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([-1.0 - step, 0.0, 0.0, -1.0 - step]))
+        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([-1.0 - step, 0.0, -1.0 - step, 0.0]))
 
-    def test_links_close_without_a_contact_force_are_free(self) -> None:
+    def test_a_contact_force_from_the_floor_or_ball_beside_a_robot_is_free(self) -> None:
+        """A link pressed on the floor or the ball, right next to another
+        robot, feels a contact force but touches no robot."""
+
         scenes, envs = self.pair()
         self.bring_link_near(scenes[1], mover=0, target=3, gap_m=0.1)
-        rewards = [env.step(STAND)[1] for env in envs]
-        torch.testing.assert_close(rewards[1][0], rewards[0][0])
-
-    def test_a_link_pressed_on_the_floor_beside_a_robot_is_free(self) -> None:
-        scenes, envs = self.pair()
-        self.bring_link_near(scenes[1], mover=0, target=3, gap_m=0.25)
-        scenes[1].robots[0].data.body_pos_w[0, 3, 2] = 0.04  # Head_upper on the floor
-        scenes[1].push_link(0, 0, "Head_upper", (0.0, 0.0, 40.0))
-        rewards = [env.step(STAND)[1] for env in envs]
-        torch.testing.assert_close(rewards[1][0], rewards[0][0])
-
-    def test_a_link_on_the_ball_beside_a_robot_is_free(self) -> None:
-        scenes, envs = self.pair()
-        self.bring_link_near(scenes[1], mover=0, target=3, gap_m=0.25)
-        head = scenes[1].robots[0].data.body_pos_w[0, 3] - scenes[1].scene.env_origins[0]
-        scenes[1].place_ball(0, (float(head[0]) - 0.15, float(head[1])))
-        scenes[0].place_ball(0, (float(head[0]) - 0.15, float(head[1])))
         scenes[1].push_link(0, 0, "Head_upper", (30.0, 0.0, 0.0))
         rewards = [env.step(STAND)[1] for env in envs]
         torch.testing.assert_close(rewards[1][0], rewards[0][0])
 
     def test_a_near_miss_is_free(self) -> None:
         scenes, envs = self.pair()
-        self.bring_link_near(scenes[1], mover=0, target=3, gap_m=0.2)
+        self.bring_link_near(scenes[1], mover=0, target=3, gap_m=0.05)
         rewards = [env.step(STAND)[1] for env in envs]
         torch.testing.assert_close(rewards[1][0], rewards[0][0])
 
     def test_episodes_record_contact_by_kind_of_robot(self) -> None:
         scenes, envs = self.pair()
-        self.touch(scenes[0], mover=0, target=1, gap_m=0.1)  # teammates
-        self.touch(scenes[0], mover=2, target=1, gap_m=-0.25)  # opponents, clear of robot 0
+        scenes[0].press(0, 0, "Head_upper", 1, "base", 30.0)  # teammates
+        scenes[0].press(0, 2, "Head_upper", 1, "RL_thigh", 30.0)  # opponents
         for _ in range(3):
             envs[0].step(STAND)
         shoot_at_red_goal(scenes[0], envs[0], 0)
@@ -251,6 +229,19 @@ class RobotContactTest(unittest.TestCase):
         self.assertEqual(episodes["robot_touches"][0].tolist(), [1, 1, 1, 0])
         torch.testing.assert_close(episodes["teammate_contact_seconds"][0], torch.tensor([seconds, seconds, 0.0, 0.0]))
         torch.testing.assert_close(episodes["opponent_contact_seconds"][0], torch.tensor([0.0, seconds, seconds, 0.0]))
+
+    def test_robot_contact_forces_name_the_pair(self) -> None:
+        """For recordings: the largest force between each two robots."""
+
+        scenes, envs = self.pair()
+        scenes[0].press(1, 3, "FR_calf", 1, "Head_lower", 12.0)
+        forces = envs[0].robot_contact_forces()
+        self.assertEqual(tuple(forces.shape), (2, 4, 4))
+        expected = torch.zeros(4, 4)
+        expected[1, 3] = expected[3, 1] = 12.0
+        torch.testing.assert_close(forces[1], expected)
+        torch.testing.assert_close(forces[0], torch.zeros(4, 4))
+
 
 if __name__ == "__main__":
     unittest.main()

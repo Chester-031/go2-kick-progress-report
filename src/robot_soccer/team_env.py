@@ -33,7 +33,8 @@ from geometry (``TeamSoccerEnv._on_floor``): the links' contact sensors give
 the net force on a link, not what it touched.  Touching another robot, teammate or opponent, can be
 charged the same way, to both robots (``robot_contact_penalty`` once per
 touch, then ``robot_contact_penalty_per_second``; both 0 by default), from
-the links' contact forces and geometry (``TeamSoccerEnv._touching``).
+contact sensors filtered robot against robot (``TeamSoccerEnv._touching``):
+physics names the robot a link pushes on.
 
 Each robot's observation (``TEAM_OBSERVATION_DIM``) is the single-robot
 70-D observation (``observations.build_entity_observation``: 48-D stock
@@ -48,7 +49,6 @@ ids being reset; its tags come back in the finished-episode records
 
 from __future__ import annotations
 
-import itertools
 import math
 from typing import Any, Callable
 
@@ -76,6 +76,14 @@ ROBOT_ASSETS = ("robot", "robot_1", "robot_2", "robot_3")
 ROBOT_PRIMS = ("Robot", "Robot_1", "Robot_2", "Robot_3")
 OBSERVATION_GROUPS = ("policy", "robot_1", "robot_2", "robot_3")
 CONTACT_SENSORS = ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")
+# Robot-robot contact sensors (``team_env_cfg``), one per robot link, rows by
+# robot and columns in ROBOT_BODY_NAMES order: each is filtered against every
+# link of the other three robots (PhysX filters one sensor body against many
+# bodies, not several against several), the other robots in robot order and
+# each one's links in ROBOT_BODY_NAMES order.
+ROBOT_CONTACT_SENSORS = tuple(
+    tuple(f"robot_contact_{robot}_{link}" for link in ROBOT_BODY_NAMES) for robot in range(NUM_ROBOTS)
+)
 TEAM_EXTRA_FEATURES = 8
 TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
 # Columns of the single-robot observation that describe its opponent (body
@@ -107,23 +115,6 @@ FLOOR_LINK_HEIGHT_M = {
     "Head_upper": 0.06,
     "Head_lower": 0.04,
 }
-# Robot-robot contact (``TeamSoccerEnv._touching``): a link feels more than
-# ROBOT_CONTACT_FORCE_N of contact force, is no foot, is clear of the floor
-# (origin above its FLOOR_LINK_HEIGHT_M plus ROBOT_CONTACT_FLOOR_MARGIN_M) and
-# of the ball (origin farther than ROBOT_CONTACT_BALL_CLEAR_M from its
-# centre), and another robot has a link origin within ROBOT_CONTACT_REACH_M of
-# it: a Go2 link reaches about 0.1 m from its origin, so touching surfaces
-# have origins up to about 0.2 m apart.  Calibrated on 64+64 recorded
-# self-play episodes of the 8B-tick full runs (go2-contact-20261105): 77% of
-# forced non-foot links have another robot's link origin within 0.15 m and
-# about 4-8% none within 1 m (ball, floor); force 1-20 N and reach 0.2-0.4 m
-# move the touching share by under 2 points.  The earlier origins-within-
-# 0.15 m rule found no contact this misses, and counted about 10% of
-# robot-time with no force at all (near misses) as touching.
-ROBOT_CONTACT_FORCE_N = 1.0
-ROBOT_CONTACT_FLOOR_MARGIN_M = 0.03
-ROBOT_CONTACT_BALL_CLEAR_M = 0.25
-ROBOT_CONTACT_REACH_M = 0.3
 # Stock Go2 regularizer weights (per second; times the 0.02 s step), used
 # only for the logged motion cost.
 TORQUE_WEIGHT = 2.0e-4
@@ -162,6 +153,7 @@ class TeamSoccerEnv:
         self.robots = [scene.scene[name] for name in ROBOT_ASSETS]
         self.ball = scene.scene["ball"]
         self.link_contacts = [scene.scene[name] for name in CONTACT_SENSORS]
+        self.robot_contacts = [[scene.scene[name] for name in row] for row in ROBOT_CONTACT_SENSORS]
         for robot in self.robots:
             if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
                 raise RuntimeError(f"robot bodies changed: {robot.body_names}")
@@ -299,6 +291,9 @@ class TeamSoccerEnv:
         # the previous episode's terminal contacts.
         for sensor in self.link_contacts:
             sensor.reset(ids)
+        for row in self.robot_contacts:
+            for sensor in row:
+                sensor.reset(ids)
 
     # ------------------------------------------------------------ observation
     def _observe(self) -> torch.Tensor:
@@ -404,7 +399,7 @@ class TeamSoccerEnv:
             self.floor_contact_penalty * touchdown.float()
             + self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()
         )
-        touching_teammate, touching_opponent = self._touching(link_forces)
+        touching_teammate, touching_opponent = self._touching()
         touching = touching_teammate | touching_opponent
         touch = touching & ~self.touching
         self.touching = touching
@@ -503,9 +498,10 @@ class TeamSoccerEnv:
         link of each robot, links in robot body order: of the physics
         substeps of the last step, the one where that link's force was
         largest.  Net means summed over everything the link touches (floor,
-        ball, robots), so it says that a link was hit, not by what; callers
-        tell those apart from geometry.  Zero right after a reset.  Public
-        for recordings (``scripts/record_team.py``)."""
+        ball, robots), so it says that a link was hit, not by what
+        (``robot_contact_forces`` names robots).  The base's is the fall
+        signal.  Zero right after a reset.  Public for recordings
+        (``scripts/record_team.py``)."""
 
         forces = []
         for sensor, columns in zip(self.link_contacts, self.contact_columns):
@@ -543,42 +539,37 @@ class TeamSoccerEnv:
         up_z = torch.stack([-robot.data.projected_gravity_b[:, 2] for robot in self.robots], dim=1)
         return low | (up_z < FLOOR_TILT_UP_Z)
 
-    def _touching(self, link_forces: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """``[N,4]`` whether each robot touches its teammate, and whether it
-        touches an opponent, this step.  Physics says which links were hit
-        (``link_forces``, ``link_contact_forces``: net force per link, so not
-        by what); geometry rules out the floor and the ball and names the
-        robot.  A link counts when its force exceeds
-        ``ROBOT_CONTACT_FORCE_N``, it is no foot, its origin is clear of the
-        floor (``FLOOR_LINK_HEIGHT_M`` plus ``ROBOT_CONTACT_FLOOR_MARGIN_M``)
-        and of the ball (``ROBOT_CONTACT_BALL_CLEAR_M``); two robots touch
-        when a counted link of either has a link origin of the other within
-        ``ROBOT_CONTACT_REACH_M``, and then both do.  Unlike the earlier
-        origins-within-0.15 m rule, closeness alone is no touch and pressed
-        bodies count however far apart their origins are.  Filtered contact
-        sensors (which would name the other body) are avoided: 76 filters per
-        environment hung Isaac Sim at startup (``team_env_cfg``)."""
+    def robot_contact_forces(self) -> torch.Tensor:
+        """``[N,4,4]`` the largest contact force (newtons) between any link
+        of one robot and any link of another at the last physics substep of
+        the last step, from the robot-robot contact sensors: symmetric, zero
+        on the diagonal and wherever two robots do not touch.  Unlike
+        ``link_contact_forces`` (net force per link, from anything), this
+        names the other robot.  Public for recordings
+        (``scripts/record_team.py``)."""
 
-        positions = torch.stack([robot.data.body_pos_w for robot in self.robots], dim=1)
-        height = positions[..., 2] - self.origins[:, None, None, 2]
-        ball = self.ball.data.root_pos_w[:, None, None, :]
-        pressed = (
-            (torch.linalg.vector_norm(link_forces, dim=-1) > ROBOT_CONTACT_FORCE_N)
-            & (height > self.floor_link_height + ROBOT_CONTACT_FLOOR_MARGIN_M)
-            & torch.isfinite(self.floor_link_height)
-            & (torch.linalg.vector_norm(positions - ball, dim=-1) > ROBOT_CONTACT_BALL_CLEAR_M)
-        )
-        teammate = torch.zeros(self.num_envs, NUM_ROBOTS, dtype=torch.bool, device=self.device)
-        opponent = torch.zeros_like(teammate)
-        for first, second in itertools.combinations(range(NUM_ROBOTS), 2):
-            within_reach = torch.cdist(positions[:, first], positions[:, second]) < ROBOT_CONTACT_REACH_M
-            touch = (pressed[:, first, :, None] & within_reach).any(dim=(1, 2)) | (
-                pressed[:, second, None, :] & within_reach
-            ).any(dim=(1, 2))
-            kind = teammate if ROBOT_TEAM[first] == ROBOT_TEAM[second] else opponent
-            kind[:, first] |= touch
-            kind[:, second] |= touch
-        return teammate, opponent
+        links = len(ROBOT_BODY_NAMES)
+        forces = torch.zeros(self.num_envs, NUM_ROBOTS, NUM_ROBOTS, device=self.device)
+        for robot, row in enumerate(self.robot_contacts):
+            matrix = torch.stack([sensor.data.force_matrix_w[:, 0] for sensor in row], dim=1)
+            strongest = torch.linalg.vector_norm(matrix, dim=-1).view(self.num_envs, links, NUM_ROBOTS - 1, links)
+            others = [other for other in range(NUM_ROBOTS) if other != robot]
+            forces[:, robot, others] = strongest.amax(dim=(1, 3))
+        return torch.maximum(forces, forces.transpose(1, 2))
+
+    def _touching(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """``[N,4]`` whether each robot touches its teammate, and whether it
+        touches an opponent, this step: any contact force between one of its
+        links and one of the other robot's (``robot_contact_forces``), feet
+        included; both robots of a pair touch.  Physics alone decides, so a
+        link pressed on the floor or the ball next to a robot is no touch and
+        two bodies pressed together are one wherever their link origins
+        are."""
+
+        touching = self.robot_contact_forces() > 0.0
+        same_team = torch.tensor(ROBOT_TEAM, device=self.device)
+        same_team = same_team[:, None] == same_team[None, :]
+        return (touching & same_team).any(dim=2), (touching & ~same_team).any(dim=2)
 
     def _motion_cost(self) -> torch.Tensor:
         """``[N,4]`` what the stock Go2 motion regularizers would have

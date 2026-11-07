@@ -15,6 +15,7 @@ from typing import Any
 import torch
 
 from robot_soccer.contact import ROBOT_BODY_NAMES
+from robot_soccer.team_env import ROBOT_CONTACT_SENSORS
 
 ENV_SPACING_M = 12.0
 LOW_OBSERVATION_DIM = 48
@@ -75,6 +76,18 @@ class _LinkContacts:
         self.data.net_forces_w_history[_rows(env_ids, self.data.net_forces_w_history.shape[0])] = 0.0
 
 
+class _RobotContacts:
+    """One robot link's contact sensor filtered against every link of the
+    other three robots: ``force_matrix_w`` ``[N,1,57,3]``, the other robots
+    in robot order, each one's links in ``ROBOT_BODY_NAMES`` order."""
+
+    def __init__(self, num_envs: int) -> None:
+        self.data = SimpleNamespace(force_matrix_w=torch.zeros(num_envs, 1, 3 * len(ROBOT_BODY_NAMES), 3))
+
+    def reset(self, env_ids: Any = None) -> None:
+        self.data.force_matrix_w[_rows(env_ids, self.data.force_matrix_w.shape[0])] = 0.0
+
+
 class _SceneEntries(dict):
     def __init__(self, entries: dict[str, Any], origins: torch.Tensor) -> None:
         super().__init__(entries)
@@ -97,6 +110,9 @@ class FakeTeamScene:
             entries[name] = self.robots[index]
         for name in ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3"):
             entries[name] = _LinkContacts(num_envs)
+        for row in ROBOT_CONTACT_SENSORS:
+            for name in row:
+                entries[name] = _RobotContacts(num_envs)
         self.scene = _SceneEntries(entries, origins)
         self.observation_manager = SimpleNamespace(compute=self._observations)
         self.action_manager = SimpleNamespace(action=torch.zeros(num_envs, 48), prev_action=torch.zeros(num_envs, 48))
@@ -133,6 +149,21 @@ class FakeTeamScene:
 
         sensor = self.scene[("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")[robot]]
         sensor.data.net_forces_w_history[env, 1, sensor.body_names.index(link)] = torch.tensor(force)
+
+    def press(self, env: int, robot: int, link: str, other: int, other_link: str, force: float) -> None:
+        """Make robot ``robot``'s ``link`` and robot ``other``'s
+        ``other_link`` in env ``env`` push on each other with ``force``
+        newtons (equal and opposite, along x) in every later step, as their
+        robot-robot contact sensors report it."""
+
+        for first, first_link, second, second_link, sign in (
+            (robot, link, other, other_link, 1.0),
+            (other, other_link, robot, link, -1.0),
+        ):
+            sensor = self.scene[ROBOT_CONTACT_SENSORS[first][ROBOT_BODY_NAMES.index(first_link)]]
+            others = [index for index in range(4) if index != first]
+            column = others.index(second) * len(ROBOT_BODY_NAMES) + ROBOT_BODY_NAMES.index(second_link)
+            sensor.data.force_matrix_w[env, 0, column] = torch.tensor([sign * force, 0.0, 0.0])
 
     def robot_xy(self) -> torch.Tensor:
         """``[N,4,2]`` env-local robot positions."""

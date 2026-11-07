@@ -31,8 +31,9 @@ GAE lambda, learning rate
 with its adaptive target KL, steps per env per iteration, the minibatch size,
 epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
 anneal power (0 = constant), and the robot contact penalty: whether there is
-one, then its charge per touch and per second (pilot10's 1 + 1/s stalled the
-score, so 1 is the top of the range).  The floor penalty stays at the trainer's
+one, then its charge per second at the start of a contact and how many
+seconds of contact double it (``team_env``: it stops at a goal a second,
+the top of the range).  The floor penalty stays at the trainer's
 default.  The first trial is the current defaults
 (``BASELINE_TRIALS``).  The control (position or velocity) is fixed per
 study.
@@ -103,8 +104,8 @@ MINIBATCH_LIMIT = 442368
 def suggest(trial: optuna.trial.BaseTrial, max_minibatch_samples: int = MINIBATCH_LIMIT) -> dict[str, Any]:
     """The trial's settings (``team_train`` flag names, plus
     ``minibatch_samples``, which ``train_arguments`` turns into a minibatch
-    count).  A trial without a robot contact penalty does not draw its two
-    scales."""
+    count).  A trial without a robot contact penalty does not draw its rate
+    or doubling time."""
 
     contact_on = trial.suggest_categorical("robot_contact_on", [False, True])
     return {
@@ -122,11 +123,13 @@ def suggest(trial: optuna.trial.BaseTrial, max_minibatch_samples: int = MINIBATC
         "past_kl_coef": trial.suggest_float("past_kl_coef", 0.003, 1.0, log=True),
         "magnet_kl_base": trial.suggest_float("magnet_kl_base", 0.003, 0.5, log=True),
         "magnet_kl_power": trial.suggest_float("magnet_kl_power", 0.0, 0.5),
-        "robot_contact_penalty": (
-            trial.suggest_float("robot_contact_penalty", 0.01, 1.0, log=True) if contact_on else 0.0
-        ),
         "robot_contact_penalty_per_second": (
             trial.suggest_float("robot_contact_penalty_per_second", 0.01, 1.0, log=True) if contact_on else 0.0
+        ),
+        # Recorded self-play clinches last seconds (touches over 1 s: 78% of
+        # contact time, over 4 s: 49%).
+        "robot_contact_doubling_seconds": (
+            trial.suggest_float("robot_contact_doubling_seconds", 0.25, 4.0, log=True) if contact_on else math.inf
         ),
     }
 

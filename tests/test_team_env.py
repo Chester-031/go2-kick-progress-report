@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 
 import torch
@@ -140,14 +141,18 @@ class FloorContactTest(unittest.TestCase):
 
 
 class RobotContactTest(unittest.TestCase):
-    """Both robots of a contact are charged, teammates and opponents alike:
-    once per touch and then for every step they stay in touch.  A contact is
+    """Both robots of a contact are charged, teammates and opponents alike,
+    for every step they stay in touch, at a rate that doubles with every
+    ``doubling_seconds`` of contact (a brief touch costs little, a long
+    clinch more and more) up to a goal a second.  A contact is
     physics saying that a link of one robot pushes on a link of another (the
     filtered robot-robot contact sensors), whichever links they are: neither
     closeness nor a contact force from the floor or the ball is one."""
 
     @staticmethod
-    def pair(touch: float = 1.0, per_second: float = 2.0) -> tuple[list[FakeTeamScene], list[TeamSoccerEnv]]:
+    def pair(
+        per_second: float = 0.5, doubling_seconds: float = math.inf
+    ) -> tuple[list[FakeTeamScene], list[TeamSoccerEnv]]:
         """Two identical environments (same starts) with the penalty on."""
 
         scenes, envs = [], []
@@ -158,8 +163,8 @@ class RobotContactTest(unittest.TestCase):
                     scene=scene,
                     reset_sampler=TeamADR(num_envs=2, num_versus_best_envs=0, seed=5),
                     shaping=PotentialShaping(ShapingWeights(), gamma=0.99),
-                    robot_contact_penalty=touch,
                     robot_contact_penalty_per_second=per_second,
+                    robot_contact_doubling_seconds=doubling_seconds,
                 )
             )
             scenes.append(scene)
@@ -172,24 +177,54 @@ class RobotContactTest(unittest.TestCase):
         target_base = scene.robots[target].data.body_pos_w[0, 0]
         scene.robots[mover].data.body_pos_w[0, 3] = target_base + torch.tensor([gap_m, 0.0, 0.0])
 
-    def test_both_robots_pay_once_per_touch_then_every_step(self) -> None:
+    def test_both_robots_pay_every_step_in_touch(self) -> None:
         scenes, envs = self.pair()
         scenes[1].press(0, 0, "Head_upper", 3, "base", 30.0)  # opponents
-        differences = []
+        step = 0.5 * scenes[0].step_dt
         for _ in range(3):
             rewards = [env.step(STAND)[1] for env in envs]
-            differences.append(rewards[1][0] - rewards[0][0])
-        step = 2.0 * scenes[0].step_dt
-        torch.testing.assert_close(differences[0], torch.tensor([-1.0 - step, 0.0, 0.0, -1.0 - step]))
-        torch.testing.assert_close(differences[1], torch.tensor([-step, 0.0, 0.0, -step]))
-        torch.testing.assert_close(differences[2], torch.tensor([-step, 0.0, 0.0, -step]))
+            torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([-step, 0.0, 0.0, -step]))
+
+    def test_the_rate_doubles_with_every_doubling_seconds_of_contact(self) -> None:
+        dt = 0.02
+        scenes, envs = self.pair(per_second=0.25, doubling_seconds=2 * dt)
+        scenes[1].press(0, 1, "base", 2, "base", 30.0)
+        for k in range(4):
+            rewards = [env.step(STAND)[1] for env in envs]
+            charge = 0.25 * dt * 2.0 ** (k / 2)
+            torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([0.0, -charge, -charge, 0.0]))
+
+    def test_time_apart_pays_back_contact_time_so_a_brief_gap_does_not_reset_it(self) -> None:
+        """Otherwise robots could step apart for a tick to clear the count."""
+
+        dt = 0.02
+        scenes, envs = self.pair(per_second=0.2, doubling_seconds=2 * dt)
+        scenes[1].press(0, 1, "base", 2, "base", 30.0)
+        for _ in range(5):
+            for env in envs:
+                env.step(STAND)
+        scenes[1].press(0, 1, "base", 2, "base", 0.0)
+        rewards = [env.step(STAND)[1] for env in envs]
+        torch.testing.assert_close(rewards[1][0], rewards[0][0])
+        scenes[1].press(0, 1, "base", 2, "base", 30.0)
+        rewards = [env.step(STAND)[1] for env in envs]
+        charge = 0.2 * dt * 2.0 ** (4 / 2)
+        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([0.0, -charge, -charge, 0.0]))
+
+    def test_the_rate_stops_at_a_goal_a_second(self) -> None:
+        dt = 0.02
+        scenes, envs = self.pair(per_second=0.5, doubling_seconds=dt)
+        scenes[1].press(0, 1, "base", 2, "base", 30.0)
+        for _ in range(10):
+            rewards = [env.step(STAND)[1] for env in envs]
+        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([0.0, -dt, -dt, 0.0]))
 
     def test_teammates_pay_too(self) -> None:
         scenes, envs = self.pair()
         scenes[1].press(0, 2, "Head_upper", 3, "base", 30.0)
         rewards = [env.step(STAND)[1] for env in envs]
-        step = 2.0 * scenes[0].step_dt
-        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([0.0, 0.0, -1.0 - step, -1.0 - step]))
+        step = 0.5 * scenes[0].step_dt
+        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([0.0, 0.0, -step, -step]))
 
     def test_any_links_count_feet_and_far_apart_origins_included(self) -> None:
         """Stepping on another robot is touching it, however far apart the
@@ -198,8 +233,8 @@ class RobotContactTest(unittest.TestCase):
         scenes, envs = self.pair()
         scenes[1].press(0, 0, "FL_foot", 2, "base", 5.0)
         rewards = [env.step(STAND)[1] for env in envs]
-        step = 2.0 * scenes[0].step_dt
-        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([-1.0 - step, 0.0, -1.0 - step, 0.0]))
+        step = 0.5 * scenes[0].step_dt
+        torch.testing.assert_close(rewards[1][0] - rewards[0][0], torch.tensor([-step, 0.0, -step, 0.0]))
 
     def test_a_contact_force_from_the_floor_or_ball_beside_a_robot_is_free(self) -> None:
         """A link pressed on the floor or the ball, right next to another

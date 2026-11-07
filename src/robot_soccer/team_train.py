@@ -132,16 +132,16 @@ def _parser() -> argparse.ArgumentParser:
         help="reward taken per second while a robot has a part other than its feet on the floor",
     )
     parser.add_argument(
-        "--robot-contact-penalty",
-        type=float,
-        default=0.0,
-        help="reward taken from both robots each time two robots, teammates or opponents, start touching (team_env)",
-    )
-    parser.add_argument(
         "--robot-contact-penalty-per-second",
         type=float,
         default=0.0,
-        help="reward taken per second from each robot while it touches another robot",
+        help="reward taken per second from both robots while two robots, teammates or opponents, touch (team_env)",
+    )
+    parser.add_argument(
+        "--robot-contact-doubling-seconds",
+        type=float,
+        default=math.inf,
+        help="seconds of contact that double the robot contact charge, up to a goal a second (default: never)",
     )
     parser.add_argument("--adr-buffer-size", type=int, default=64)
     parser.add_argument("--adr-low-threshold", type=float, default=0.2)
@@ -350,8 +350,8 @@ def run(args: argparse.Namespace) -> int:
         shaping=PotentialShaping(ShapingWeights(), gamma=args.gamma),
         floor_contact_penalty=args.floor_contact_penalty,
         floor_contact_penalty_per_second=args.floor_contact_penalty_per_second,
-        robot_contact_penalty=args.robot_contact_penalty,
         robot_contact_penalty_per_second=args.robot_contact_penalty_per_second,
+        robot_contact_doubling_seconds=args.robot_contact_doubling_seconds,
     )
     device = env.device
     best_rows = slice(selfplay, selfplay + versus)
@@ -463,8 +463,8 @@ def run(args: argparse.Namespace) -> int:
             "defense_share": args.defense_share,
             "floor_contact_penalty": args.floor_contact_penalty,
             "floor_contact_penalty_per_second": args.floor_contact_penalty_per_second,
-            "robot_contact_penalty": args.robot_contact_penalty,
             "robot_contact_penalty_per_second": args.robot_contact_penalty_per_second,
+            "robot_contact_doubling_seconds": args.robot_contact_doubling_seconds,
             "eval_reference": (
                 f"learner {args.eval_lag_iterations} iterations earlier"
                 if frozen is None

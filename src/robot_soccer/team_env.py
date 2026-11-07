@@ -31,10 +31,15 @@ penalties robots spent about half the match on their backs, and with them
 they moved kneeling on their rear shins.  Being on the floor is judged
 from geometry (``TeamSoccerEnv._on_floor``): the links' contact sensors give
 the net force on a link, not what it touched.  Touching another robot, teammate or opponent, can be
-charged the same way, to both robots (``robot_contact_penalty`` once per
-touch, then ``robot_contact_penalty_per_second``; both 0 by default), from
-contact sensors filtered robot against robot (``TeamSoccerEnv._touching``):
-physics names the robot a link pushes on.
+charged too, to both robots, from contact sensors filtered robot against
+robot (``TeamSoccerEnv._touching``: physics names the robot a link pushes
+on), at a rate that grows with how long they have been in touch
+(``robot_contact_penalty_per_second``, doubling every
+``robot_contact_doubling_seconds``, up to
+``ROBOT_CONTACT_MAX_PENALTY_PER_SECOND``): in recorded self-play, touches
+over 1 s were 13% of touches but 78% of the time robots touched, so a flat
+charge large enough to stop the long clinches would also tax the brief
+bumps of play.
 
 Each robot's observation (``TEAM_OBSERVATION_DIM``) is the single-robot
 70-D observation (``observations.build_entity_observation``: 48-D stock
@@ -115,6 +120,9 @@ FLOOR_LINK_HEIGHT_M = {
     "Head_upper": 0.06,
     "Head_lower": 0.04,
 }
+# The robot contact charge doubles with contact time but stops at a goal a
+# second, so that long clinches cannot swamp every other reward.
+ROBOT_CONTACT_MAX_PENALTY_PER_SECOND = 1.0
 # Stock Go2 regularizer weights (per second; times the 0.02 s step), used
 # only for the logged motion cost.
 TORQUE_WEIGHT = 2.0e-4
@@ -136,16 +144,21 @@ class TeamSoccerEnv:
         geometry: FieldGeometry = FieldGeometry(),
         floor_contact_penalty: float = 0.0,
         floor_contact_penalty_per_second: float = 0.0,
-        robot_contact_penalty: float = 0.0,
         robot_contact_penalty_per_second: float = 0.0,
+        robot_contact_doubling_seconds: float = math.inf,
     ) -> None:
         """``floor_contact_penalty``: reward taken from a robot each time a
         part other than its feet touches down on the floor;
         ``floor_contact_penalty_per_second``: taken per second while one
-        stays there (``_on_floor``).  ``robot_contact_penalty`` and
-        ``robot_contact_penalty_per_second``: the same for touching another
-        robot, charged to both (``_touching``).  All 0 by default (no
-        charge)."""
+        stays there (``_on_floor``); both 0 by default (no charge).
+        ``robot_contact_penalty_per_second``: taken per second from both
+        robots while two touch (``_touching``; 0 by default), doubled for
+        every ``robot_contact_doubling_seconds`` a robot has been in touch
+        (default never) up to ``ROBOT_CONTACT_MAX_PENALTY_PER_SECOND``.  The
+        contact time counts up while a robot touches another and back down
+        while it touches none, so a brief gap barely lowers it (stepping
+        apart for a tick clears nothing) and only as long apart as together
+        clears it."""
 
         self.scene = scene
         self.device = torch.device(scene.device)
@@ -167,8 +180,8 @@ class TeamSoccerEnv:
         self.step_dt = float(scene.step_dt)
         self.floor_contact_penalty = float(floor_contact_penalty)
         self.floor_contact_penalty_per_second = float(floor_contact_penalty_per_second)
-        self.robot_contact_penalty = float(robot_contact_penalty)
         self.robot_contact_penalty_per_second = float(robot_contact_penalty_per_second)
+        self.robot_contact_doubling_seconds = float(robot_contact_doubling_seconds)
         # Per body (robot order): the height its origin counts as on the
         # floor below; feet never (-inf).
         self.floor_link_height = torch.tensor(
@@ -201,6 +214,8 @@ class TeamSoccerEnv:
         self.floor_touchdowns = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
         self.floor_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.touching = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+        # Seconds in touch with another robot, less seconds apart since (>= 0).
+        self.contact_time = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.robot_touches = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
         self.teammate_contact_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
         self.opponent_contact_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
@@ -283,6 +298,7 @@ class TeamSoccerEnv:
         self.floor_touchdowns[ids] = 0
         self.floor_seconds[ids] = 0.0
         self.touching[ids] = False
+        self.contact_time[ids] = 0.0
         self.robot_touches[ids] = 0
         self.teammate_contact_seconds[ids] = 0.0
         self.opponent_contact_seconds[ids] = 0.0
@@ -406,10 +422,11 @@ class TeamSoccerEnv:
         self.robot_touches += touch.long()
         self.teammate_contact_seconds += self.step_dt * touching_teammate.float()
         self.opponent_contact_seconds += self.step_dt * touching_opponent.float()
-        contact_charge = (
-            self.robot_contact_penalty * touch.float()
-            + self.robot_contact_penalty_per_second * self.step_dt * touching.float()
+        rate = self.robot_contact_penalty_per_second * torch.exp2(
+            self.contact_time / self.robot_contact_doubling_seconds
         )
+        contact_charge = self.step_dt * touching.float() * rate.clamp(max=ROBOT_CONTACT_MAX_PENALTY_PER_SECOND)
+        self.contact_time = (self.contact_time + torch.where(touching, self.step_dt, -self.step_dt)).clamp(min=0.0)
         reward = goal_reward + shaping - floor_charge - contact_charge
         if not bool(torch.isfinite(reward).all()):
             raise RuntimeError("non-finite reward")

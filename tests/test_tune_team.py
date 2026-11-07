@@ -128,26 +128,26 @@ class RobotContactKnobTest(unittest.TestCase):
     def test_the_baseline_has_no_penalty_like_the_trainer_defaults(self) -> None:
         defaults = team_train._parser().parse_args(["--output-dir", "o"])
         params = tune.suggest(optuna.trial.FixedTrial(tune.BASELINE_TRIALS[0]))
-        self.assertEqual(params["robot_contact_penalty"], defaults.robot_contact_penalty)
         self.assertEqual(params["robot_contact_penalty_per_second"], defaults.robot_contact_penalty_per_second)
-        self.assertEqual(params["robot_contact_penalty"], 0.0)
+        self.assertEqual(params["robot_contact_doubling_seconds"], defaults.robot_contact_doubling_seconds)
+        self.assertEqual(params["robot_contact_penalty_per_second"], 0.0)
 
     def test_off_trials_do_not_draw_the_scales(self) -> None:
         study = optuna.create_study()
         trial = study.ask()
-        while tune.suggest(trial)["robot_contact_penalty"] != 0.0:
+        while tune.suggest(trial)["robot_contact_penalty_per_second"] != 0.0:
             trial = study.ask()
-        self.assertNotIn("robot_contact_penalty", trial.params)
         self.assertNotIn("robot_contact_penalty_per_second", trial.params)
+        self.assertNotIn("robot_contact_doubling_seconds", trial.params)
 
     def test_on_trials_reach_team_train_as_flags(self) -> None:
-        chosen = dict(tune.BASELINE_TRIALS[0], robot_contact_on=True, robot_contact_penalty=0.1,
-                      robot_contact_penalty_per_second=0.03)
+        chosen = dict(tune.BASELINE_TRIALS[0], robot_contact_on=True, robot_contact_penalty_per_second=0.1,
+                      robot_contact_doubling_seconds=0.5)
         params = tune.suggest(optuna.trial.FixedTrial(chosen))
         arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
                                          budget_steps=500_000_000, num_envs=4096, output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
-        self.assertEqual((parsed.robot_contact_penalty, parsed.robot_contact_penalty_per_second), (0.1, 0.03))
+        self.assertEqual((parsed.robot_contact_penalty_per_second, parsed.robot_contact_doubling_seconds), (0.1, 0.5))
 
     def test_contact_shares_are_pooled_over_the_last_fifth(self) -> None:
         def contact(iteration: int, teammate: float, opponent: float) -> dict:

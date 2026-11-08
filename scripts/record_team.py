@@ -1,7 +1,9 @@
 """Record 2v2 matches between two checkpoints, without Isaac's renderer.
 
 Red plays ``--red`` and blue ``--blue`` (default: the same weights), both
-with their mean actions.  Starts (``--starts``): ``field``, the symmetric
+with their mean actions, or with ``--sample-actions`` sampling from the
+policy's action distribution as training does (training and its evaluation
+score the sampled policy, so this is the behaviour the scores describe).  Starts (``--starts``): ``field``, the symmetric
 random match starts of ``team_adr`` (ball and all four robots anywhere on
 the field), or ``adr``, in-distribution starts drawn from the red
 checkpoint's own ADR ranges as they were when it was saved (one team, at
@@ -57,6 +59,7 @@ def main() -> None:
     parser.add_argument("--defenders", choices=("policy", "parked", "blind"), default="policy")
     parser.add_argument("--ranges-from", type=Path, help="checkpoint giving the adr ranges (default: --red)")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--sample-actions", action="store_true", help="sample actions as in training (default: mean)")
     from isaaclab.app import AppLauncher
 
     AppLauncher.add_app_launcher_args(parser)
@@ -161,10 +164,12 @@ def main() -> None:
                 hidden[..., SINGLE_ROBOT_OPPONENT_COLUMNS] = True
                 hidden[..., other_opponent_columns] = True
                 observation[hidden & defending[..., None]] = 0.0
+            red_act = red.act if args.sample_actions else red.act_inference
+            blue_act = blue.act if args.sample_actions else blue.act_inference
             action = torch.cat(
                 (
-                    red.act_inference(pack(observation[:, :2])).reshape(args.num_envs, 2, 12),
-                    blue.act_inference(pack(observation[:, 2:])).reshape(args.num_envs, 2, 12),
+                    red_act(pack(observation[:, :2])).reshape(args.num_envs, 2, 12),
+                    blue_act(pack(observation[:, 2:])).reshape(args.num_envs, 2, 12),
                 ),
                 dim=1,
             )

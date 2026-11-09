@@ -185,10 +185,13 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
 
 
 def open_study(storage: optuna.storages.BaseStorage, study_name: str, seed: int, worker: int,
-               budget_steps: int) -> optuna.Study:
+               warmup_steps: int) -> optuna.Study:
     """Create or join the shared study as one worker.  Each worker (Slurm
     array task) seeds its sampler with ``seed + worker``: with one shared
-    seed every worker draws the same random startup trials."""
+    seed every worker draws the same random startup trials.  The median
+    pruner prunes nothing before ``warmup_steps``, in the units the caller
+    reports trials in (million environment steps here, trained minutes in
+    ``tune_team``)."""
 
     return optuna.create_study(
         study_name=study_name,
@@ -196,9 +199,7 @@ def open_study(storage: optuna.storages.BaseStorage, study_name: str, seed: int,
         direction="maximize",
         load_if_exists=True,
         sampler=optuna.samplers.TPESampler(seed=seed + worker, multivariate=True, group=True, constant_liar=True),
-        # Scores near the start of a run say little (every trial is near 0
-        # at full difficulty), so prune only past 40% of the budget.
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=8, n_warmup_steps=int(0.4 * budget_steps / 1e6)),
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=8, n_warmup_steps=warmup_steps),
     )
 
 
@@ -216,8 +217,10 @@ def main() -> None:
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     worker = int(os.environ.get("SLURM_ARRAY_TASK_ID", "0"))
+    # Scores near the start of a run say little (every trial is near 0 at
+    # full difficulty), so prune only past 40% of the budget.
     study = open_study(JournalStorage(JournalFileBackend(str(args.storage))), args.study_name, args.seed, worker,
-                       args.budget_steps)
+                       warmup_steps=int(0.4 * args.budget_steps / 1e6))
     args.study = study
     if worker == 0 and not study.trials:
         for baseline in BASELINE_TRIALS:

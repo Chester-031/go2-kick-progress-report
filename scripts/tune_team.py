@@ -6,18 +6,21 @@ through a journal file, exactly as ``tune_optuna.py`` does for the
 single-robot task: each copy asks for a trial, trains it as a fresh Isaac
 Lab process from scratch, reports the score as the run goes so the median
 pruner can stop weak trials, and repeats until the study has ``--trials``
-trials.  Every trial gets the same number of environment steps
-(``--budget-steps``, sized from the pilots so that the score has flattened
-by then), so settings with longer rollouts get fewer PPO iterations.
+trials, or until the worker's Slurm time (``--worker-hours``) could not fit
+another whole trial (``time_for_trial``).  Every trial trains for the same
+time (``--budget-hours``, Isaac's start-up not counted; ``team_train
+--max-train-seconds``): progress follows PPO updates rather than samples
+(the 2026-11-07 study's trial 2, 32768 environments, matched pilot9, 4096
+environments, update for update with 4 times the data per update, and
+pilot9 kept improving to its 10000th update, about 10 h), so a fixed number
+of samples per trial favoured the environment counts that update least.
 
-The number of environments is fixed for the whole study at the most that
-fits on the GPU (``--num-envs``).  The minibatch size is searched, by
-exponent, up to the most that survives backprop next to the physics buffers
-(``--max-minibatch-samples``): at the most that fits, too few PPO updates
-happen in a trial's budget (the first study's baseline scored 0.28 where 16384
-environments with 74k minibatches reached 0.45).  How many minibatches a
-rollout splits into follows from that size and the rollout's length
-(``minibatch_count``).
+The number of environments is searched (``num_envs``, 2048 to 32768: data
+per update against updates per hour), and so is the minibatch size, by
+exponent, from 4096 up to the most that survives backprop next to the
+physics buffers (``--max-minibatch-samples``); a size past the whole rollout is the
+whole rollout.  How many minibatches a rollout splits into follows from that
+size and the rollout's length (``minibatch_count``).
 
 Every trial uses the ``shared`` design (every robot from the robot-ball
 range).  The ``ball`` design (arm B: ball-only ADR, robots anywhere) was a
@@ -26,15 +29,18 @@ of probes and no self-play episodes scored in 4k iterations, and the robots
 learned to stand still (potential shaping repays approaching the ball at
 the end of the episode, so without goals nothing pays for moving).
 
-Searched (``suggest``): the discount gamma (also the shaping discount),
-GAE lambda, learning rate
+Searched (``suggest``): the environment count, the share of self-play
+that are defense episodes once the attacker scores from 2.5 m
+(``team_train --defense-share``, the defense practice of pilots 6 to 9), the
+discount gamma (also the shaping discount), GAE lambda, learning rate
 with its adaptive target KL, steps per env per iteration, the minibatch size,
 epochs, the PPO clip, and the two Ataraxos KL weights with the magnet's
 anneal power (0 = constant), and the robot contact penalty: whether there is
 one, then its charge per second at the start of a contact and how many
 seconds of contact double it (``team_env``: it stops at a goal a second,
 the top of the range).  The floor penalty stays at the trainer's
-default.  The first trial is the current defaults
+default.  The first trial is pilot9's settings: the trainer's
+defaults at 4096 environments with a defense share of 0.25
 (``BASELINE_TRIALS``).  The control (position or velocity) is fixed per
 study.
 
@@ -53,7 +59,7 @@ it compares scores alone.
 
     python scripts/tune_team.py --storage study/journal.log --study-name go2-team-position \\
         --control position --opponent frozen/position_it16800.pt --trials 24 \\
-        --budget-steps 500000000 --python ISAAC_PYTHON --out-dir study/trials
+        --budget-hours 10 --worker-hours 48 --python ISAAC_PYTHON --out-dir study/trials
 """
 
 from __future__ import annotations
@@ -76,9 +82,12 @@ from optuna.storages.journal import JournalFileBackend
 from tune_optuna import MetricsReader, open_study
 
 DIFFICULTIES = ("0.25", "0.5", "1")
-# The defaults of robot_soccer.team_train (Optuna trial 34 of the
-# single-robot study plus the paper's KL weights).
+# pilot9: the defaults of robot_soccer.team_train (Optuna trial 34 of the
+# single-robot study plus the paper's KL weights) at 4096 environments with
+# a quarter of self-play defending.
 _BASELINE = {
+    "num_envs": 4096,
+    "defense_share": 0.25,
     "one_minus_gamma": 1.0 - 0.9968,
     "one_minus_lam": 1.0 - 0.955,
     "learning_rate": 1.13e-3,
@@ -99,6 +108,14 @@ BASELINE_TRIALS = (_BASELINE,)
 # The largest minibatch that fits next to 49152 environments on an A100 80GB
 # at the longest rollout (go2-throughput-20261030 fit tests).
 MINIBATCH_LIMIT = 442368
+# Environment counts searched; 32768 is the fastest with robot-robot contact
+# sensors and starts in about 32 min (go2-pair-contact-20261107 probes).
+NUM_ENVS = (2048, 4096, 8192, 16384, 32768)
+# Iteration cap of a trial: never reached, the training time ends it.
+TRIAL_ITERATIONS = 10**6
+# Worst Isaac start-up of a trial (32768 environments: about 32 min), which a
+# worker leaves room for besides the training time.
+STARTUP_ALLOWANCE_HOURS = 1.0
 
 
 def suggest(trial: optuna.trial.BaseTrial, max_minibatch_samples: int = MINIBATCH_LIMIT) -> dict[str, Any]:
@@ -110,6 +127,8 @@ def suggest(trial: optuna.trial.BaseTrial, max_minibatch_samples: int = MINIBATC
     contact_on = trial.suggest_categorical("robot_contact_on", [False, True])
     return {
         "adr_design": "shared",
+        "num_envs": trial.suggest_categorical("num_envs", NUM_ENVS),
+        "defense_share": trial.suggest_float("defense_share", 0.05, 0.5),
         # Searched as 1 - gamma on a log scale: 0.99 .. 0.999.
         "gamma": 1.0 - trial.suggest_float("one_minus_gamma", 1.0e-3, 1.0e-2, log=True),
         # Searched as 1 - lambda on a log scale: 0.9 .. 0.99.
@@ -117,7 +136,7 @@ def suggest(trial: optuna.trial.BaseTrial, max_minibatch_samples: int = MINIBATC
         "learning_rate": trial.suggest_float("learning_rate", 1.0e-4, 3.0e-3, log=True),
         "desired_kl": trial.suggest_float("desired_kl", 0.003, 0.03, log=True),
         "steps_per_env": trial.suggest_categorical("steps_per_env", [6, 12, 24, 48]),
-        "minibatch_samples": trial.suggest_int("minibatch_samples", 16384, max_minibatch_samples, log=True),
+        "minibatch_samples": trial.suggest_int("minibatch_samples", 4096, max_minibatch_samples, log=True),
         "num_learning_epochs": trial.suggest_int("num_learning_epochs", 2, 16, log=True),
         "clip_param": trial.suggest_float("clip_param", 0.1, 0.3),
         "past_kl_coef": trial.suggest_float("past_kl_coef", 0.003, 1.0, log=True),
@@ -151,25 +170,23 @@ def train_arguments(
     *,
     control: str,
     opponent: Path,
-    budget_steps: int,
-    num_envs: int,
+    budget_hours: float,
     output: Path,
 ) -> list[str]:
-    """``robot_soccer.team_train`` arguments for one trial: ``budget_steps``
-    environment steps at the study's fixed environment count, minibatches of
-    at most the trial's ``minibatch_samples``, checkpoints every 100
-    iterations and at the end."""
+    """``robot_soccer.team_train`` arguments for one trial: ``budget_hours``
+    of training (``--max-train-seconds``) at the trial's environment count,
+    minibatches of at most the trial's ``minibatch_samples``, checkpoints
+    every 100 iterations and at the end."""
 
-    iterations = math.ceil(budget_steps / (num_envs * params["steps_per_env"]))
     arguments = [
         "--output-dir", str(output),
         "--control", control,
         "--eval-checkpoint", str(opponent),
-        "--num-envs", str(num_envs),
-        "--iterations", str(iterations),
+        "--iterations", str(TRIAL_ITERATIONS),
+        "--max-train-seconds", str(budget_hours * 3600.0),
         "--checkpoint-interval", "100",
         "--num-mini-batches",
-        str(minibatch_count(num_envs=num_envs, steps_per_env=params["steps_per_env"],
+        str(minibatch_count(num_envs=params["num_envs"], steps_per_env=params["steps_per_env"],
                             minibatch_samples=params["minibatch_samples"])),
     ]
     for name, value in params.items():
@@ -177,6 +194,23 @@ def train_arguments(
             continue
         arguments += ["--" + name.replace("_", "-"), str(value)]
     return arguments
+
+
+def trained_minutes(records: list[dict[str, Any]]) -> float:
+    """Minutes a run has trained (rollouts plus updates, Isaac's start-up
+    not counted): the clock the pruner compares trials on, since every
+    trial gets the same training time whatever its iteration length."""
+
+    return sum(record["timing"]["rollout_seconds"] + record["timing"]["update_seconds"] for record in records) / 60.0
+
+
+def time_for_trial(*, elapsed_hours: float, worker_hours: float, budget_hours: float) -> bool:
+    """Whether a worker ``elapsed_hours`` into its ``worker_hours`` of Slurm
+    time can still fit a whole trial: its training time plus the slowest
+    Isaac start-up.  A trial cut off by the time limit would stay RUNNING in
+    the study forever."""
+
+    return elapsed_hours + budget_hours + STARTUP_ALLOWANCE_HOURS <= worker_hours
 
 
 def score(records: list[dict[str, Any]], fraction: float = 0.2) -> float:
@@ -232,8 +266,8 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
     output = args.out_dir / f"trial_{trial.number:03d}"
     command = [
         args.python, "-m", "robot_soccer.team_train", "--headless", "--device", "cuda:0",
-        *train_arguments(params, control=args.control, opponent=args.opponent, budget_steps=args.budget_steps,
-                         num_envs=args.num_envs, output=output),
+        *train_arguments(params, control=args.control, opponent=args.opponent, budget_hours=args.budget_hours,
+                         output=output),
     ]
     trial.set_user_attr("output", str(output))
     trial.set_user_attr("params", params)
@@ -246,7 +280,6 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
             command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=environment
         )
         reader = MetricsReader(output / "metrics.jsonl")
-        steps_per_iteration = args.num_envs * params["steps_per_env"]
         pruned = False
         started = time.monotonic()
         while process.poll() is None:
@@ -259,7 +292,7 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=120)
                 continue
-            trial.report(score(records), int(records[-1]["iteration"] * steps_per_iteration / 1.0e6))
+            trial.report(score(records), int(trained_minutes(records)))
             # The median pruner ranks scores alone, and trials over the
             # contact limit tend to score higher: a trial within the limit so
             # far is never pruned.
@@ -293,8 +326,8 @@ def main() -> None:
     parser.add_argument("--control", choices=("position", "velocity"), required=True)
     parser.add_argument("--opponent", type=Path, required=True, help="frozen single-robot checkpoint of the control")
     parser.add_argument("--trials", type=int, default=24)
-    parser.add_argument("--budget-steps", type=int, required=True, help="environment steps per trial")
-    parser.add_argument("--num-envs", type=int, required=True, help="fixed for the study: what fits on the GPU")
+    parser.add_argument("--budget-hours", type=float, required=True, help="training time per trial")
+    parser.add_argument("--worker-hours", type=float, required=True, help="the worker's Slurm time limit")
     parser.add_argument("--max-minibatch-samples", type=int, default=MINIBATCH_LIMIT,
                         help="top of the searched minibatch size: what fits on the GPU during backprop")
     parser.add_argument("--max-contact-share", type=float,
@@ -306,9 +339,11 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    worker_started = time.monotonic()
     worker = int(os.environ.get("SLURM_ARRAY_TASK_ID", "0"))
+    # The pruner counts trained minutes; it waits for 40% of the training time.
     study = open_study(JournalStorage(JournalFileBackend(str(args.storage))), args.study_name, args.seed, worker,
-                       args.budget_steps)
+                       warmup_steps=int(0.4 * args.budget_hours * 60))
     args.study = study
     if worker == 0 and not study.trials:
         for baseline in BASELINE_TRIALS:
@@ -318,9 +353,14 @@ def main() -> None:
     while True:
         started = [t for t in study.get_trials(deepcopy=False) if t.state != optuna.trial.TrialState.WAITING]
         if len(started) >= args.trials:
+            print("[tune] study has enough trials; worker done", flush=True)
+            break
+        elapsed_hours = (time.monotonic() - worker_started) / 3600.0
+        if not time_for_trial(elapsed_hours=elapsed_hours, worker_hours=args.worker_hours,
+                              budget_hours=args.budget_hours):
+            print(f"[tune] {elapsed_hours:.1f} h in: no time for another trial; worker done", flush=True)
             break
         run_trial(study.ask(), args)
-    print("[tune] study has enough trials; worker done", flush=True)
     sys.exit(0)
 
 

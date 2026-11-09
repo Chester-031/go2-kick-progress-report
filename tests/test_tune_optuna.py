@@ -77,7 +77,7 @@ class WorkerTest(unittest.TestCase):
         storage = optuna.storages.InMemoryStorage()
         drawn = []
         for worker in (1, 2, 3):
-            study = tune.open_study(storage, "shared", seed=0, worker=worker, budget_steps=150_000_000)
+            study = tune.open_study(storage, "shared", seed=0, worker=worker, warmup_steps=60)
             drawn.append(tuple(sorted(tune.suggest(study.ask()).items())))
         self.assertEqual(len(set(drawn)), 3, drawn)
 

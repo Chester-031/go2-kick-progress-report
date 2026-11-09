@@ -41,13 +41,56 @@ class SearchSpaceTest(unittest.TestCase):
         baseline = dict(tune.BASELINE_TRIALS[0], steps_per_env=48)
         params = tune.suggest(optuna.trial.FixedTrial(baseline))
         arguments = tune.train_arguments(params, control="velocity", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=4096, output=Path("out"))
+                                         budget_hours=10.0, output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
         self.assertEqual((parsed.control, parsed.adr_design), ("velocity", "shared"))
         self.assertEqual(parsed.eval_checkpoint, Path("frozen.pt"))
-        # 500M environment steps at 4096 envs x 48 steps per iteration.
-        self.assertEqual(parsed.iterations, 2544)
+        self.assertEqual((parsed.num_envs, parsed.defense_share), (4096, 0.25))
         self.assertAlmostEqual(parsed.magnet_kl_power, params["magnet_kl_power"])
+
+    def test_every_trial_trains_for_the_same_time(self) -> None:
+        """Progress follows PPO updates, not samples (2026-11-08: trial 2 at
+        32768 environments matched pilot9 at 4096 update for update with 4x
+        the data per update), so trials get equal training time, Isaac's
+        start-up not counted, whatever their environment count."""
+
+        for num_envs in (2048, 32768):
+            params = tune.suggest(optuna.trial.FixedTrial(dict(tune.BASELINE_TRIALS[0], num_envs=num_envs)))
+            arguments = tune.train_arguments(params, control="velocity", opponent=Path("frozen.pt"),
+                                             budget_hours=10.0, output=Path("out"))
+            parsed = team_train._parser().parse_args(arguments)
+            self.assertEqual(parsed.max_train_seconds, 36000.0)
+            self.assertGreaterEqual(parsed.iterations, 10**6)
+
+    def test_trained_minutes_add_up_rollouts_and_updates(self) -> None:
+        records = [{"iteration": i, "timing": {"rollout_seconds": 50.0, "update_seconds": 10.0}} for i in range(1, 31)]
+        self.assertAlmostEqual(tune.trained_minutes(records), 30.0)
+        self.assertEqual(tune.trained_minutes([]), 0.0)
+
+    def test_a_worker_starts_a_trial_only_if_it_can_finish_it(self) -> None:
+        # 10 h of training plus up to 1 h of Isaac start-up.
+        self.assertTrue(tune.time_for_trial(elapsed_hours=36.0, worker_hours=48.0, budget_hours=10.0))
+        self.assertFalse(tune.time_for_trial(elapsed_hours=37.5, worker_hours=48.0, budget_hours=10.0))
+
+
+class EnvironmentCountTest(unittest.TestCase):
+    """The environment count is searched (it trades data per update against
+    updates per hour); the baseline is pilot9's 4096 with its defense share."""
+
+    def test_the_count_is_searched_from_2048_to_32768(self) -> None:
+        trial = optuna.create_study().ask()
+        tune.suggest(trial)
+        self.assertEqual(tuple(trial.distributions["num_envs"].choices), (2048, 4096, 8192, 16384, 32768))
+
+    def test_the_defense_share_is_searched(self) -> None:
+        trial = optuna.create_study().ask()
+        tune.suggest(trial)
+        distribution = trial.distributions["defense_share"]
+        self.assertEqual((distribution.low, distribution.high), (0.05, 0.5))
+
+    def test_the_baseline_is_pilot9(self) -> None:
+        params = tune.suggest(optuna.trial.FixedTrial(tune.BASELINE_TRIALS[0]))
+        self.assertEqual((params["num_envs"], params["defense_share"]), (4096, 0.25))
 
 
 class MinibatchCountTest(unittest.TestCase):
@@ -55,11 +98,12 @@ class MinibatchCountTest(unittest.TestCase):
     minibatch size and the rollout's length."""
 
     @staticmethod
-    def minibatches(steps_per_env: int, num_envs: int = 65536, minibatch_samples: int = 589824) -> int:
-        chosen = dict(tune.BASELINE_TRIALS[0], steps_per_env=steps_per_env, minibatch_samples=minibatch_samples)
-        params = tune.suggest(optuna.trial.FixedTrial(chosen), max_minibatch_samples=589824)
+    def minibatches(steps_per_env: int, num_envs: int = 32768, minibatch_samples: int = 294912) -> int:
+        chosen = dict(tune.BASELINE_TRIALS[0], steps_per_env=steps_per_env, minibatch_samples=minibatch_samples,
+                      num_envs=num_envs)
+        params = tune.suggest(optuna.trial.FixedTrial(chosen))
         arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=num_envs, output=Path("out"))
+                                         budget_hours=10.0, output=Path("out"))
         return team_train._parser().parse_args(arguments).num_mini_batches
 
     def test_the_count_is_not_searched_directly(self) -> None:
@@ -75,12 +119,15 @@ class MinibatchCountTest(unittest.TestCase):
         """team_train requires the minibatches to divide the learner rows
         (three quarters of the robots' rows: 3 per environment on average)."""
 
-        rows = 3 * 65536
+        rows = 3 * 32768
         for steps_per_env in (6, 12, 24, 48):
-            # 500000 goes into no rollout evenly.
-            count = self.minibatches(steps_per_env, minibatch_samples=500000)
+            # 400000 goes into no rollout evenly.
+            count = self.minibatches(steps_per_env, minibatch_samples=400000)
             self.assertEqual(rows % count, 0, steps_per_env)
-            self.assertLessEqual(rows * steps_per_env / count, 500000, steps_per_env)
+            self.assertLessEqual(rows * steps_per_env / count, 400000, steps_per_env)
+
+    def test_a_minibatch_larger_than_the_rollout_is_the_whole_rollout(self) -> None:
+        self.assertEqual(self.minibatches(6, num_envs=2048, minibatch_samples=442368), 1)
 
 
 class ExponentSamplingTest(unittest.TestCase):
@@ -97,15 +144,15 @@ class ExponentSamplingTest(unittest.TestCase):
 
 
 class SearchedMinibatchTest(unittest.TestCase):
-    """The environment count is fixed at the most that fits; the minibatch
-    size is searched by exponent up to the most that fits in backprop."""
+    """The minibatch size is searched by exponent, from small to the most
+    that fits in backprop."""
 
     def test_minibatch_size_is_searched_on_a_log_scale_up_to_the_memory_limit(self) -> None:
         trial = optuna.create_study().ask()
         tune.suggest(trial, max_minibatch_samples=442368)
         distribution = trial.distributions["minibatch_samples"]
         self.assertTrue(distribution.log)
-        self.assertEqual((distribution.low, distribution.high), (16384, 442368))
+        self.assertEqual((distribution.low, distribution.high), (4096, 442368))
 
     def test_the_baseline_uses_pilot9s_minibatch(self) -> None:
         """pilot9: 4096 environments, 24 steps, 4 minibatches (3 rows per environment)."""
@@ -114,12 +161,12 @@ class SearchedMinibatchTest(unittest.TestCase):
         self.assertEqual(params["minibatch_samples"], 3 * 4096 * 24 // 4)
 
     def test_the_searched_size_sets_the_minibatch_count(self) -> None:
-        chosen = dict(tune.BASELINE_TRIALS[0], minibatch_samples=147456)
+        chosen = dict(tune.BASELINE_TRIALS[0], minibatch_samples=147456, num_envs=32768)
         params = tune.suggest(optuna.trial.FixedTrial(chosen), max_minibatch_samples=442368)
         arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=49152, output=Path("out"))
+                                         budget_hours=10.0, output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
-        self.assertEqual(parsed.num_mini_batches, 3 * 49152 * 24 // 147456)
+        self.assertEqual(parsed.num_mini_batches, 3 * 32768 * 24 // 147456)
 
 
 class RobotContactKnobTest(unittest.TestCase):
@@ -145,7 +192,7 @@ class RobotContactKnobTest(unittest.TestCase):
                       robot_contact_doubling_seconds=0.5)
         params = tune.suggest(optuna.trial.FixedTrial(chosen))
         arguments = tune.train_arguments(params, control="position", opponent=Path("frozen.pt"),
-                                         budget_steps=500_000_000, num_envs=4096, output=Path("out"))
+                                         budget_hours=10.0, output=Path("out"))
         parsed = team_train._parser().parse_args(arguments)
         self.assertEqual((parsed.robot_contact_penalty_per_second, parsed.robot_contact_doubling_seconds), (0.1, 0.5))
 

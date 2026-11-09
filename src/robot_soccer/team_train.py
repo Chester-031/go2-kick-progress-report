@@ -53,7 +53,8 @@ records; write to a new output directory).
 
 Outputs in ``--output-dir``: ``run_info.json``, ``metrics.jsonl`` (one line
 per iteration), checkpoints every ``--checkpoint-interval`` iterations and
-at the end, and one best-policy file per generation.
+at the end (``--iterations``, or the first iteration to end
+``--max-train-seconds`` after training started), and one best-policy file per generation.
 """
 
 from __future__ import annotations
@@ -97,6 +98,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps-per-env", type=int, default=24, help="policy decisions per PPO iteration")
     parser.add_argument("--policy-hz", type=int, default=50, help="policy decisions per second; must divide 50")
     parser.add_argument("--iterations", type=int, default=40000, help="last iteration to run")
+    parser.add_argument(
+        "--max-train-seconds",
+        type=float,
+        help="also stop after the iteration that ends this long after training started (Isaac start-up not counted)",
+    )
     parser.add_argument("--checkpoint-interval", type=int, default=100)
     parser.add_argument("--seed", type=int, default=83001)
     for name, value in DEFAULTS.items():
@@ -497,6 +503,8 @@ def run(args: argparse.Namespace) -> int:
 
     observation = TensorDict({"policy": learner(env.observation)}, batch_size=[learner_rows], device=device)
     previous_robot_positions: torch.Tensor | None = None
+    last_iteration = args.iterations
+    training_started = time.monotonic()
     try:
         for iteration in range(first_iteration, args.iterations + 1):
             algorithm.magnet_coef = magnet_coefficient(iteration, args.magnet_kl_base, args.magnet_kl_power)
@@ -588,7 +596,10 @@ def run(args: argparse.Namespace) -> int:
             }
             metrics_file.write(json.dumps(record, sort_keys=True) + "\n")
             metrics_file.flush()
-            if iteration % args.checkpoint_interval == 0 or iteration == args.iterations:
+            out_of_time = (
+                args.max_train_seconds is not None and time.monotonic() - training_started >= args.max_train_seconds
+            )
+            if iteration % args.checkpoint_interval == 0 or iteration == args.iterations or out_of_time:
                 checkpoint(iteration)
             summary = record["summary"]
             ranges = " ".join(
@@ -613,9 +624,12 @@ def run(args: argparse.Namespace) -> int:
                 f"sps={record['timing']['robot_steps_per_second']:.0f}" + (" PROMOTED" if promoted else ""),
                 flush=True,
             )
+            if out_of_time:
+                last_iteration = iteration
+                break
     finally:
         metrics_file.close()
-    _write_json(output / "training_summary.json", {"status": "COMPLETE", "last_iteration": args.iterations})
+    _write_json(output / "training_summary.json", {"status": "COMPLETE", "last_iteration": last_iteration})
     print(f"training=complete output={output}", flush=True)
     return 0
 

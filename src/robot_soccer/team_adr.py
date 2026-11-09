@@ -43,7 +43,10 @@ ADR moves the ranges as in the single-robot ADR (``adr``; OpenAI arXiv
 pins one knob at one edge.  Once that edge has ``buffer_size`` probe
 results, a success rate at or above ``high_threshold`` moves it one step
 outward and one at or below ``low_threshold`` one step inward, with steps
-that grow away from the start (``ADRParameter.step_at``).  There is no
+that grow away from the start (``ADRParameter.step_at``).  A probe whose
+start does not fit on the field counts as a failure: in the 2026-11-07
+study the robot-ball range grew to its 8 m limit, where no start fits, and
+stayed there untested while the attacker came to score only from 0.45 m.  There is no
 fixed-difficulty evaluation: matches take its place.
 
 The knobs open in stages (``lead_stages``), extending the single-robot
@@ -637,6 +640,7 @@ class TeamADR:
         stuck_probe = ~legal & (kind == PROBE)
         for index, side in zip(knob[stuck_probe].tolist(), edge[stuck_probe].tolist()):
             self._period_unplaced[index, side] += 1
+            self._add_probe_result(index, side, success=False)
         # Unplaceable starts and matches take a symmetric random start.
         symmetric = ~legal | symmetric_kind
         kind[stuck_probe] = MATCH
@@ -707,24 +711,36 @@ class TeamADR:
         ):
             self._period_results[index, edge] += 1
             self._period_successes[index, edge] += int(success)
-            self._buffer_count[index, edge] += 1
-            self._buffer_successes[index, edge] += int(success)
-            if int(self._buffer_count[index, edge]) < self.buffer_size:
-                continue
-            rate = int(self._buffer_successes[index, edge]) / int(self._buffer_count[index, edge])
-            self._buffer_count[index, edge] = 0
-            self._buffer_successes[index, edge] = 0
-            if rate >= self.high_threshold:
-                direction = 1
-            elif rate <= self.low_threshold:
-                direction = -1
-            else:
-                continue
-            if self._move(index, edge, direction):
-                self._period_moves[index, edge] += direction
-                moves += 1
-                self._open_gate_if_due()
+            moves += int(self._add_probe_result(index, edge, bool(success)))
         return moves
+
+    def _add_probe_result(self, index: int, edge: int, success: bool) -> bool:
+        """Put one probe result into its edge's buffer; once the buffer is
+        full, move the edge outward or inward by its success rate and empty
+        the buffer.  Played probes come from ``record``; a probe whose start
+        does not fit on the field comes from ``__call__`` as a failure, so
+        that an edge grown where no start fits (the robot-ball knob at its
+        8 m limit) narrows back to starts that can be played and tested
+        instead of staying there untested.  Returns whether the edge moved."""
+
+        self._buffer_count[index, edge] += 1
+        self._buffer_successes[index, edge] += int(success)
+        if int(self._buffer_count[index, edge]) < self.buffer_size:
+            return False
+        rate = int(self._buffer_successes[index, edge]) / int(self._buffer_count[index, edge])
+        self._buffer_count[index, edge] = 0
+        self._buffer_successes[index, edge] = 0
+        if rate >= self.high_threshold:
+            direction = 1
+        elif rate <= self.low_threshold:
+            direction = -1
+        else:
+            return False
+        if not self._move(index, edge, direction):
+            return False
+        self._period_moves[index, edge] += direction
+        self._open_gate_if_due()
+        return True
 
     def _move(self, index: int, edge: int, direction: int) -> bool:
         """Move one edge one step outward (+1) or inward (-1), as in the

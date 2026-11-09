@@ -496,6 +496,19 @@ class TeamADRTest(unittest.TestCase):
         adr.record(probe_episodes("ball_goal_distance_m", UPPER, [True] * 4))
         self.assertGreater(adr.ranges()[ball, UPPER].item(), PARAMETERS[ball].start)
 
+    def test_an_edge_whose_probes_cannot_be_placed_narrows(self) -> None:
+        # Trial 2 of the 2026-11-07 study: the robot-ball range had grown to
+        # its 8 m limit, where no start fits on the field, so the edge was
+        # never tested again and every self-play start kept drawing from it.
+        adr = TeamADR(num_envs=64, num_versus_best_envs=64, buffer_size=4, seed=3, design="shared")
+        adr.lead_stage = len(adr.lead_stages)
+        robot_ball = PARAMETER_INDEX["robot_ball_distance_m"]
+        adr.set_range("robot_ball_distance_m", 0.45, PARAMETERS[robot_ball].maximum)
+        adr.set_range("ball_goal_distance_m", 0.15, 2.9)
+        for _ in range(20):
+            adr(torch.arange(64))
+        self.assertLess(adr.ranges()[robot_ball, UPPER].item(), PARAMETERS[robot_ball].maximum)
+
     def test_the_hold_band_holds(self) -> None:
         adr = TeamADR(design="staged", num_envs=4, num_versus_best_envs=2, buffer_size=10)
         before = adr.ranges()

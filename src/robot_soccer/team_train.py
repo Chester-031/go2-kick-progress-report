@@ -55,6 +55,10 @@ Outputs in ``--output-dir``: ``run_info.json``, ``metrics.jsonl`` (one line
 per iteration), checkpoints every ``--checkpoint-interval`` iterations and
 at the end (``--iterations``, or the first iteration to end
 ``--max-train-seconds`` after training started), and one best-policy file per generation.
+
+On CUDA, ``--gpu-heartbeat`` (on by default) keeps a tiny kernel running
+beside training (``gpu_heartbeat``), so Torch's low-GPU-utilization policy
+does not cancel runs whose training leaves the GPU idle half the time.
 """
 
 from __future__ import annotations
@@ -158,6 +162,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-lag-iterations", type=int, default=500, help="how far back the lagged reference is")
     parser.add_argument("--snapshot-interval", type=int, default=50, help="iterations between lagged snapshots")
     parser.add_argument("--eval-window", type=int, default=400, help="evaluation matches in the rolling score")
+    parser.add_argument(
+        "--gpu-heartbeat",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="keep a tiny kernel running beside training so the GPU never reads idle (gpu_heartbeat)",
+    )
     return parser
 
 
@@ -324,6 +334,10 @@ def run(args: argparse.Namespace) -> int:
     if learner_rows % settings.num_mini_batches:
         raise ValueError("learner rows must divide into the mini-batches")
     output = prepare_output_directory(args.output_dir)
+    if args.gpu_heartbeat and str(args.device).startswith("cuda"):
+        from .gpu_heartbeat import GpuHeartbeat
+
+        GpuHeartbeat(args.device).start()
 
     adr = TeamADR(
         num_envs=num_envs,

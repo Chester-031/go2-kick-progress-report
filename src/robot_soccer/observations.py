@@ -104,12 +104,24 @@ def _require_tensor(
     name: str,
     value: Any,
     shape: tuple[int, ...],
+    *,
+    finite: bool = True,
 ) -> torch.Tensor:
     if not torch.is_tensor(value) or tuple(value.shape) != shape:
         raise ValueError(f"{name} must have shape {shape}.")
-    if not bool(torch.isfinite(value).all()):
+    if finite and not bool(torch.isfinite(value).all()):
         raise ValueError(f"{name} must be finite.")
     return value
+
+
+def _all_finite(tensors: list[torch.Tensor]) -> bool:
+    """Whether every element of ``tensors`` is finite, with one host sync
+    (one per tensor if their dtypes differ)."""
+
+    flat = [tensor.reshape(-1) for tensor in tensors]
+    if len({tensor.dtype for tensor in flat}) != 1:
+        return all(bool(torch.isfinite(tensor).all()) for tensor in flat)
+    return bool(torch.isfinite(torch.cat(flat)).all())
 
 
 def build_entity_observation(
@@ -139,27 +151,6 @@ def build_entity_observation(
     if not torch.is_tensor(low_observation) or low_observation.ndim != 2:
         raise ValueError("low_observation must have shape [N,48].")
     batch = low_observation.shape[0]
-    _require_tensor(
-        "low_observation",
-        low_observation,
-        (batch, LOW_OBSERVATION_DIM),
-    )
-    _require_tensor("robot_position_w", robot_position_w, (batch, 3))
-    _require_tensor(
-        "robot_quaternion_wxyz",
-        robot_quaternion_wxyz,
-        (batch, 4),
-    )
-    _require_tensor("ball_position_w", ball_position_w, (batch, 3))
-    _require_tensor("ball_velocity_w", ball_velocity_w, (batch, 3))
-    _require_tensor("goal_xy_w", goal_xy_w, (batch, 2))
-    _require_tensor("env_origin_xy_w", env_origin_xy_w, (batch, 2))
-    _require_tensor("time_remaining", time_remaining, (batch,))
-    if not torch.is_tensor(contact_seen) or contact_seen.shape != (batch,):
-        raise ValueError("contact_seen must have shape [N].")
-    if contact_seen.dtype != torch.bool:
-        raise ValueError("contact_seen must be Boolean.")
-
     device, dtype = low_observation.device, low_observation.dtype
     if opponent_present is None:
         opponent_present = torch.zeros(batch, dtype=torch.bool, device=device)
@@ -167,10 +158,45 @@ def build_entity_observation(
         opponent_position_w = torch.zeros(batch, 3, dtype=dtype, device=device)
     if opponent_velocity_w is None:
         opponent_velocity_w = torch.zeros(batch, 3, dtype=dtype, device=device)
-    if opponent_present.shape != (batch,) or opponent_present.dtype != torch.bool:
-        raise ValueError("opponent_present must be Boolean [N].")
-    _require_tensor("opponent_position_w", opponent_position_w, (batch, 3))
-    _require_tensor("opponent_velocity_w", opponent_velocity_w, (batch, 3))
+    inputs = (
+        ("low_observation", low_observation, (batch, LOW_OBSERVATION_DIM)),
+        ("robot_position_w", robot_position_w, (batch, 3)),
+        ("robot_quaternion_wxyz", robot_quaternion_wxyz, (batch, 4)),
+        ("ball_position_w", ball_position_w, (batch, 3)),
+        ("ball_velocity_w", ball_velocity_w, (batch, 3)),
+        ("goal_xy_w", goal_xy_w, (batch, 2)),
+        ("env_origin_xy_w", env_origin_xy_w, (batch, 2)),
+        ("time_remaining", time_remaining, (batch,)),
+    )
+    opponents = (
+        ("opponent_position_w", opponent_position_w, (batch, 3)),
+        ("opponent_velocity_w", opponent_velocity_w, (batch, 3)),
+    )
+
+    def validate(finite: bool) -> None:
+        """Every input check, in order; finiteness only if ``finite``."""
+
+        for name, value, shape in inputs:
+            _require_tensor(name, value, shape, finite=finite)
+        if not torch.is_tensor(contact_seen) or contact_seen.shape != (batch,):
+            raise ValueError("contact_seen must have shape [N].")
+        if contact_seen.dtype != torch.bool:
+            raise ValueError("contact_seen must be Boolean.")
+        if opponent_present.shape != (batch,) or opponent_present.dtype != torch.bool:
+            raise ValueError("opponent_present must be Boolean [N].")
+        for name, value, shape in opponents:
+            _require_tensor(name, value, shape, finite=finite)
+
+    # Shapes and types first; whether the inputs are finite is checked
+    # together with the result below (one host sync, not eleven).  The
+    # computation has no side effects, so any failure raises the same
+    # error as checking each input before it: ``validate(True)`` finds the
+    # first one.
+    try:
+        validate(finite=False)
+    except ValueError:
+        validate(finite=True)
+        raise
 
     yaw = yaw_from_quaternion_wxyz(robot_quaternion_wxyz)
     robot_xy = robot_position_w[:, :2]
@@ -235,7 +261,8 @@ def build_entity_observation(
     observation = torch.cat((low_observation, entity), dim=1)
     if observation.shape != (batch, POLICY_OBSERVATION_DIM):
         raise AssertionError(f"Policy observation drifted: {tuple(observation.shape)}")
-    if not bool(torch.isfinite(observation).all()):
+    if not _all_finite([*(value for _, value, _ in (*inputs, *opponents)), observation]):
+        validate(finite=True)
         raise RuntimeError("Policy observation contains a non-finite value.")
 
     return observation, {

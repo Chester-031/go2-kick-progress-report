@@ -62,6 +62,7 @@ import torch
 from . import timing
 from .config import POLICY_OBSERVATION_DIM, FieldGeometry
 from .contact import ROBOT_BODY_NAMES
+from .fast_step import SceneStep, detach_sensors, force_matrix_reader
 from .observations import build_entity_observation, world_to_body, yaw_from_quaternion_wxyz
 from .shaping import PotentialShaping, ShapingState
 from .task_limits import (
@@ -139,6 +140,29 @@ JOINT_ACCELERATION_WEIGHT = 2.5e-7
 ACTION_RATE_WEIGHT = 0.01
 
 
+def rows_to_cpu(columns: dict[str, torch.Tensor], rows: torch.Tensor) -> dict[str, torch.Tensor]:
+    """``{name: value[rows].cpu()}`` for ``[N,...]`` columns, gathered and
+    copied once per dtype rather than once per column (each copy to the
+    host waits for the GPU).  Each column comes back contiguous, with its
+    own dtype and trailing shape."""
+
+    by_dtype: dict[torch.dtype, list[str]] = {}
+    for name, value in columns.items():
+        by_dtype.setdefault(value.dtype, []).append(name)
+    count = int(rows.numel())
+    out: dict[str, torch.Tensor] = {}
+    for names in by_dtype.values():
+        flat = torch.cat([columns[name].reshape(columns[name].shape[0], -1) for name in names], dim=1)
+        host = flat[rows].cpu()
+        start = 0
+        for name in names:
+            shape = tuple(columns[name].shape[1:])
+            width = math.prod(shape)
+            out[name] = host[:, start : start + width].reshape(count, *shape).contiguous()
+            start += width
+    return {name: out[name] for name in columns}
+
+
 class TeamSoccerEnv:
     """2v2 soccer: ``step`` takes ``[N,4,12]`` actions and returns
     ``[N,4,D]`` observations, ``[N,4]`` rewards, ``[N]`` dones and extras."""
@@ -176,6 +200,22 @@ class TeamSoccerEnv:
         self.ball = scene.scene["ball"]
         self.link_contacts = [scene.scene[name] for name in CONTACT_SENSORS]
         self.robot_contacts = [[scene.scene[name] for name in row] for row in ROBOT_CONTACT_SENSORS]
+        # The robot-robot force matrices come straight from PhysX where the
+        # sensors have a PhysX view (``fast_step.force_matrix_reader``); those
+        # sensors then leave the scene's update and reset loops, whose
+        # bookkeeping nothing reads any more.
+        direct = [[force_matrix_reader(sensor) for sensor in row] for row in self.robot_contacts]
+        self._robot_contact_reads = [
+            [read or (lambda sensor=sensor: sensor.data.force_matrix_w) for read, sensor in zip(reads, row)]
+            for reads, row in zip(direct, self.robot_contacts)
+        ]
+        self._sensors_to_reset = [*self.link_contacts] + [
+            sensor for reads, row in zip(direct, self.robot_contacts) for read, sensor in zip(reads, row) if read is None
+        ]
+        self.detached_sensors = detach_sensors(
+            scene.scene,
+            [sensor for reads, row in zip(direct, self.robot_contacts) for read, sensor in zip(reads, row) if read],
+        )
         for robot in self.robots:
             if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
                 raise RuntimeError(f"robot bodies changed: {robot.body_names}")
@@ -201,6 +241,22 @@ class TeamSoccerEnv:
             device=self.device,
         )
         self.max_episode_length = round(episode_seconds / self.step_dt)
+        # ``ManagerBasedRLEnv.step`` without the managers the task never
+        # reads (``fast_step.SceneStep``), where that is provably the same.
+        # None: ``scene.step``, for the reason in ``scene_step_fallback``.
+        self._fast_scene_step, self.scene_step_fallback = SceneStep.attach(
+            scene, longest_episode_s=float(episode_seconds)
+        )
+        if self._fast_scene_step is not None or self.detached_sensors:
+            step = self._fast_scene_step
+            print(
+                "[team_env] scene step: "
+                + ("stock (" + self.scene_step_fallback + ")" if step is None else "fast")
+                + ("" if step is None else f", commands {'computed' if step.compute_commands else 'skipped (inert)'}")
+                + f"; robot-robot contacts read from PhysX: {sum(read is not None for row in direct for read in row)}"
+                + f", sensors out of the scene loops: {self.detached_sensors}",
+                flush=True,
+            )
         self.reset_sampler = reset_sampler
         self.shaping = shaping
         self.geometry = geometry
@@ -210,6 +266,7 @@ class TeamSoccerEnv:
         # Each robot's teammate, and its two opponents.
         self.teammate = torch.tensor([1, 0, 3, 2], device=self.device)
         self.opponents = torch.tensor([[2, 3], [2, 3], [0, 1], [0, 1]], device=self.device)
+        self.same_team = team[:, None] == team[None, :]
 
         n = self.num_envs
         self.red_goal_side = torch.ones(n, dtype=torch.long, device=self.device)
@@ -238,10 +295,17 @@ class TeamSoccerEnv:
         self.ledger_gamma = float(shaping.gamma)
         self.ledger = {name: torch.zeros(n, NUM_ROBOTS, device=self.device) for name in LEDGER}
         self.reset_tags: dict[str, torch.Tensor] = {}
-        # Robot-steps where the blow-up guard bit, since construction.
-        self.observation_clips = 0
+        # Robot-steps where the blow-up guard bit, since construction
+        # (``observation_clips``; counted on the device, read when logged).
+        self._observation_clips = torch.zeros((), dtype=torch.long, device=self.device)
         self._reset_idx(torch.arange(n, device=self.device))
         self.observation = self._observe()
+
+    @property
+    def observation_clips(self) -> int:
+        """Robot-steps where the blow-up guard bit, since construction."""
+
+        return int(self._observation_clips)
 
     # ------------------------------------------------------------------ state
     def _robot_state(self) -> dict[str, torch.Tensor]:
@@ -262,11 +326,17 @@ class TeamSoccerEnv:
         goal[..., 0] = side.float() * GOAL_CENTER_X_M
         return goal
 
-    def _shaping_state(self, robot: dict[str, torch.Tensor], ball_xy: torch.Tensor) -> ShapingState:
+    def _shaping_state(
+        self, robot: dict[str, torch.Tensor], ball_xy: torch.Tensor, goal_xy: torch.Tensor | None = None
+    ) -> ShapingState:
+        """``goal_xy``: ``_attacked_goal_xy()`` if already computed."""
+
+        if goal_xy is None:
+            goal_xy = self._attacked_goal_xy()
         return ShapingState(
             robot["xy"].reshape(-1, 2),
             ball_xy[:, None, :].expand(-1, NUM_ROBOTS, -1).reshape(-1, 2),
-            self._attacked_goal_xy().reshape(-1, 2),
+            goal_xy.reshape(-1, 2),
             robot["height"].reshape(-1),
             robot["up"].reshape(-1),
         )
@@ -324,12 +394,10 @@ class TeamSoccerEnv:
         for value in self.ledger.values():
             value[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
-        # the previous episode's terminal contacts.
-        for sensor in self.link_contacts:
+        # the previous episode's terminal contacts.  Robot-robot sensors read
+        # straight from PhysX have no buffers to reset.
+        for sensor in self._sensors_to_reset:
             sensor.reset(ids)
-        for row in self.robot_contacts:
-            for sensor in row:
-                sensor.reset(ids)
 
     # ------------------------------------------------------------ observation
     def _observe(self) -> torch.Tensor:
@@ -383,7 +451,7 @@ class TeamSoccerEnv:
             dim=1,
         )
         observation = torch.cat((single, extra), dim=1).reshape(n, NUM_ROBOTS, TEAM_OBSERVATION_DIM)
-        self.observation_clips += int((observation.abs() > OBSERVATION_LIMIT).any(dim=2).sum())
+        self._observation_clips += (observation.abs() > OBSERVATION_LIMIT).any(dim=2).sum()
         return observation.clamp(-OBSERVATION_LIMIT, OBSERVATION_LIMIT)
 
     # ------------------------------------------------------------------- step
@@ -394,10 +462,13 @@ class TeamSoccerEnv:
             raise RuntimeError("actions must be finite [N,4,12]")
         before_robot = self._robot_state()
         before_ball = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
-        before = self._shaping_state(before_robot, before_ball)
+        # The goals change only at resets, after the shaping.
+        goal_xy = self._attacked_goal_xy()
+        before = self._shaping_state(before_robot, before_ball, goal_xy)
 
         with timing.section("env.physics"):
-            self.scene.step(actions.reshape(n, NUM_ROBOTS * 12).detach().clone())
+            scene_step = self.scene.step if self._fast_scene_step is None else self._fast_scene_step
+            scene_step(actions.reshape(n, NUM_ROBOTS * 12).detach().clone())
         self.episode_length += 1
         _post = timing.section("env.post")
         _post.__enter__()
@@ -425,11 +496,11 @@ class TeamSoccerEnv:
         done = red_goal | blue_goal | boundary | timeout
 
         terminal = done[:, None].expand(n, NUM_ROBOTS).reshape(-1)
-        shaping, _ = self.shaping(before, self._shaping_state(after_robot, ball_xy), terminal)
+        shaping, _ = self.shaping(before, self._shaping_state(after_robot, ball_xy, goal_xy), terminal)
         shaping = shaping.reshape(n, NUM_ROBOTS)
         red_score = red_goal.float() - blue_goal.float()
         goal_reward = torch.where(self.is_red[None, :], red_score[:, None], -red_score[:, None])
-        on_floor = self._on_floor()
+        on_floor = self._on_floor(after_robot["up"])
         touchdown = on_floor & ~self.on_floor
         self.on_floor = on_floor
         self.floor_touchdowns += touchdown.long()
@@ -471,32 +542,32 @@ class TeamSoccerEnv:
         _post.__exit__(None, None, None)
         episodes: dict[str, torch.Tensor] = {}
         if done_ids.numel():
-            outcome = torch.full_like(done_ids, OUTCOMES.index("timeout"))
-            outcome = torch.where(boundary[done_ids], OUTCOMES.index("boundary"), outcome)
-            outcome = torch.where(blue_goal[done_ids], OUTCOMES.index("blue_goal"), outcome)
-            outcome = torch.where(red_goal[done_ids], OUTCOMES.index("red_goal"), outcome)
+            outcome = torch.full_like(done, OUTCOMES.index("timeout"), dtype=torch.long)
+            outcome = torch.where(boundary, OUTCOMES.index("boundary"), outcome)
+            outcome = torch.where(blue_goal, OUTCOMES.index("blue_goal"), outcome)
+            outcome = torch.where(red_goal, OUTCOMES.index("red_goal"), outcome)
             columns = {
                 "outcome": outcome,
-                "red_goal": red_goal[done_ids],
-                "blue_goal": blue_goal[done_ids],
-                "boundary": boundary[done_ids],
-                "timeout": timeout[done_ids],
-                "episode_steps": self.episode_length[done_ids],
-                "touched": self.touched[done_ids],
-                "falls": self.falls[done_ids],
-                "shaping_return": self.shaping_return[done_ids],
-                "motion_cost": self.motion_cost[done_ids],
-                "floor_touchdowns": self.floor_touchdowns[done_ids],
-                "floor_seconds": self.floor_seconds[done_ids],
-                "robot_touches": self.robot_touches[done_ids],
-                "teammate_contact_seconds": self.teammate_contact_seconds[done_ids],
-                "opponent_contact_seconds": self.opponent_contact_seconds[done_ids],
-                "travel_m": self.travel[done_ids],
-                **{f"ledger_{name}": value[done_ids] for name, value in self.ledger.items()},
-                **{name: value[done_ids] for name, value in self.reset_tags.items()},
+                "red_goal": red_goal,
+                "blue_goal": blue_goal,
+                "boundary": boundary,
+                "timeout": timeout,
+                "episode_steps": self.episode_length,
+                "touched": self.touched,
+                "falls": self.falls,
+                "shaping_return": self.shaping_return,
+                "motion_cost": self.motion_cost,
+                "floor_touchdowns": self.floor_touchdowns,
+                "floor_seconds": self.floor_seconds,
+                "robot_touches": self.robot_touches,
+                "teammate_contact_seconds": self.teammate_contact_seconds,
+                "opponent_contact_seconds": self.opponent_contact_seconds,
+                "travel_m": self.travel,
+                **{f"ledger_{name}": value for name, value in self.ledger.items()},
+                **self.reset_tags,
             }
             with timing.section("env.episodes_cpu"):
-                episodes = {name: value.cpu() for name, value in columns.items()}
+                episodes = rows_to_cpu(columns, done_ids)
             with timing.section("env.reset"):
                 self._reset_idx(done_ids)
         with timing.section("env.observe"):
@@ -540,7 +611,7 @@ class TeamSoccerEnv:
         for _ in range(ticks):
             if every_tick is not None:
                 every_tick(action, observation)
-            action[finished] = 0.0
+            action.masked_fill_(finished[:, None, None], 0.0)
             observation, reward, done, extras = self.step(action)
             total += discount * reward * (~finished)[:, None]
             finished |= done
@@ -583,16 +654,17 @@ class TeamSoccerEnv:
             dim=1,
         )
 
-    def _on_floor(self) -> torch.Tensor:
+    def _on_floor(self, up_z: torch.Tensor) -> torch.Tensor:
         """``[N,4]`` whether each robot has a part other than its feet on
         the floor, from geometry: tilted past ``FLOOR_TILT_UP_Z`` or a
         link's origin below its ``FLOOR_LINK_HEIGHT_M``.  Unlike the base
         contact sensors behind the ``falls`` count, this sees knees and
-        shins, and ignores bumps into other robots or the ball."""
+        shins, and ignores bumps into other robots or the ball.  ``up_z``:
+        ``[N,4]`` the world-z of each base's up axis now
+        (``_robot_state()["up"]``)."""
 
         height = torch.stack([robot.data.body_pos_w[..., 2] for robot in self.robots], dim=1)
         low = (height - self.origins[:, None, None, 2] < self.floor_link_height).any(dim=2)
-        up_z = torch.stack([-robot.data.projected_gravity_b[:, 2] for robot in self.robots], dim=1)
         return low | (up_z < FLOOR_TILT_UP_Z)
 
     def robot_contact_forces(self) -> torch.Tensor:
@@ -610,7 +682,7 @@ class TeamSoccerEnv:
             if not row:
                 continue
             later = list(range(robot + 1, NUM_ROBOTS))
-            matrix = torch.stack([sensor.data.force_matrix_w[:, 0] for sensor in row], dim=1)
+            matrix = torch.stack([read()[:, 0] for read in self._robot_contact_reads[robot]], dim=1)
             strongest = torch.linalg.vector_norm(matrix, dim=-1).view(self.num_envs, links, len(later), links)
             forces[:, robot, later] = strongest.amax(dim=(1, 3))
         return forces + forces.transpose(1, 2)
@@ -625,9 +697,7 @@ class TeamSoccerEnv:
         are."""
 
         touching = self.robot_contact_forces() > 0.0
-        same_team = torch.tensor(ROBOT_TEAM, device=self.device)
-        same_team = same_team[:, None] == same_team[None, :]
-        return (touching & same_team).any(dim=2), (touching & ~same_team).any(dim=2)
+        return (touching & self.same_team).any(dim=2), (touching & ~self.same_team).any(dim=2)
 
     def _motion_cost(self) -> torch.Tensor:
         """``[N,4]`` what the stock Go2 motion regularizers would have

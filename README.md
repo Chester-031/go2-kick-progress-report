@@ -215,6 +215,30 @@ There are three ways to start a run:
 The output directory holds `run_info.json`, `metrics.jsonl` (one record per
 iteration), TensorBoard scalars, checkpoints and `training_summary.json`.
 
+### 2v2 scores: practice and held out
+
+`robot_soccer.team_train` logs `eval`, red's match score (win 1, draw 0.5,
+loss 0) against its reference in the evaluation slots. It is a **practice
+score**: red's transitions in those slots train PPO, so the learner
+trains on the opponent and starts it is scored on, and `tune_team` ranks
+trials by it. Score saved checkpoints on matches nothing trained on with
+the held-out evaluator:
+
+```bash
+python scripts/heldout_eval.py --headless --control velocity \
+    --red RUN_A/model_iteration_04200.pt RUN_B/model_iteration_04200.pt \
+    --blue frozen/velocity_it17400.pt --starts 128 --out heldout.json
+```
+
+It plays red sampled and mean (`--red-modes`) against the frozen blue
+checkpoint's mean action, on a fixed bank (`robot_soccer.heldout`): the
+fixed difficulties 0.25, 0.5 and 1 as training's evaluation slots draw
+them, plus whole-field starts, seeded from 990000, every start played as
+drawn and with the teams swapped, one Isaac launch for all checkpoints.
+The JSON has W/D/L, score, timeouts, goal times, falls, floor and contact
+shares per condition and red mode, and every start's outcome for paired
+comparisons.
+
 ## Videos
 
 Isaac Sim 4.5, the training stack, segfaults as soon as its RTX renderer
@@ -277,6 +301,8 @@ PYTHONPATH=src:. python -m unittest discover -s tests -t .
   what ends an episode and the direct controls.
 - `test_tune_optuna`, `test_plot_training` and `test_encode_replay` cover
   the tuning worker, the plots and the choice of replay episodes. The first
-  also needs `optuna`.
+  also needs `optuna`, as does `test_tune_team` (the 2v2 worker).
+- `test_team_train_loop` runs the 2v2 training loop on the fake four-robot
+  scene; `test_heldout` covers the held-out bank and match loop.
 - `scripts/benchmark_environment.py` times the wrapper on the fake scene.
 - `tests/synthetic_run.py` writes a plausible run directory for the plots.

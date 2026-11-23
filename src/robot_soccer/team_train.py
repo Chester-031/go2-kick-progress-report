@@ -23,7 +23,11 @@ of slot (``team_adr``):
   and a reference plays blue, from fixed-difficulty ADR starts (difficulty
   0.25, 0.5 and 1, either team attacking; the same tasks in every run).
   Red's score there (``eval`` in the metrics: win 1, draw 0.5, loss 0, per
-  difficulty and as a rolling window) is how training is judged.  The
+  difficulty and as a rolling window) is a practice score, not a held-out
+  one: red's transitions in these slots train PPO like any other (a sixth
+  of the rows at the default slot split), so the learner trains on the
+  opponent and starts it is scored on.  Held-out scores of saved
+  checkpoints come from ``scripts/heldout_eval.py`` (``heldout``).  The
   reference is the learner's own snapshot from ``--eval-lag-iterations``
   iterations earlier (the initial random policy until then; snapshots every
   ``--snapshot-interval`` iterations), or, with ``--eval-checkpoint``, a

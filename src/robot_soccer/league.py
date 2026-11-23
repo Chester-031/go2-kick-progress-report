@@ -17,8 +17,10 @@ that started against another opponent than the current one.
   best policy reaches 0.55 only by chance (about 2 standard errors).
 - the evaluation record (kind ``eval``): the learner against its
   reference (itself a fixed number of iterations ago, or a frozen
-  checkpoint), the training-time measure of progress; above 0.5 the
-  learner is the stronger.  The window carries over when a lagged
+  checkpoint), the training-time practice score; above 0.5 the learner is
+  the stronger.  It is not held out: the learner's transitions in these
+  matches train it (``team_train``); ``scripts/heldout_eval.py`` scores
+  saved checkpoints on matches nothing trained on.  The window carries over when a lagged
   reference advances, and every evaluation match counts: the snapshot
   advances every 50 iterations (1200 steps) and a match lasts up to 1000,
   so dropping matches that straddle an advance would mostly drop long ones

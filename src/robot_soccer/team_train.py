@@ -17,7 +17,8 @@ of slot (``team_adr``):
   plays red and a frozen copy of the best policy plays blue, in ADR probes
   and matches.  When the learner wins enough matches
   (``league.BestPolicyGate``) it becomes the best policy (saved as
-  ``best_generation_NNNN.pt``);
+  ``best_generation_NNNN.pt``): the weights that played the rollout that
+  completed the winning record, before that iteration's PPO update;
 - evaluation (the last ``num_eval_envs``): the learning policy plays red
   and a reference plays blue, from fixed-difficulty ADR starts (difficulty
   0.25, 0.5 and 1, either team attacking; the same tasks in every run).
@@ -558,6 +559,17 @@ def run(args: argparse.Namespace) -> int:
             if previous_robot_positions is not None and torch.equal(robot_positions, previous_robot_positions):
                 raise RuntimeError("no robot moved during the rollout: the physics stopped (PhysX failure?)")
             previous_robot_positions = robot_positions.clone()
+            # Promote the weights that played the qualifying matches: the
+            # rollout's policy, before this iteration's update changes it
+            # (one update is num_learning_epochs x num_mini_batches Adam
+            # steps that no match has judged).
+            promoted = False
+            if gate.ready():
+                best.load_state_dict(policy.state_dict())
+                generation = gate.promote()
+                adr.new_opponent(generation)
+                save_best(generation)
+                promoted = True
             update_started = time.perf_counter()
             with torch.no_grad():
                 algorithm.compute_returns(observation)
@@ -567,13 +579,6 @@ def run(args: argparse.Namespace) -> int:
                     raise RuntimeError(f"non-finite PPO loss: {losses}")
             update_seconds = time.perf_counter() - update_started
 
-            promoted = False
-            if gate.ready():
-                best.load_state_dict(policy.state_dict())
-                generation = gate.promote()
-                adr.new_opponent(generation)
-                save_best(generation)
-                promoted = True
             if frozen is None and iteration % args.snapshot_interval == 0:
                 snapshots[iteration] = acting_state()
                 # The reference is the snapshot eval_lag_iterations back (or

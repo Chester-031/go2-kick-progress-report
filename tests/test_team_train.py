@@ -140,6 +140,39 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(part["opponent_contact_share_episode_mean"], 0.5)
         self.assertAlmostEqual(part["robot_touches_per_robot"], 1.0)
 
+    def test_the_ledger_sums_each_role_in_attack_and_defense(self) -> None:
+        """Self-play summaries add up each role's discounted goal reward,
+        shaping and charges, apart for attack and defense episodes."""
+
+        from robot_soccer.team_adr import BLUE, RED
+        from robot_soccer.team_env import LEDGER
+
+        episodes = contact_episodes([50, 50, 50], [0.0, 0.0, 0.0])
+        # An attack episode (red, lead 0), another (blue, lead 3), and a
+        # defense episode (blue attacks with lead 2).
+        episodes["advantaged_team"] = torch.tensor([RED, BLUE, BLUE])
+        episodes["lead_robot"] = torch.tensor([0, 3, 2])
+        episodes["defense"] = torch.tensor([False, False, True])
+        robots = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        for scale, name in enumerate(LEDGER, start=1):
+            episodes[f"ledger_{name}"] = scale * robots.repeat(3, 1)
+
+        ledger = summarize(episodes, step_dt=0.02)["selfplay"]["ledger"]
+        attack, defense = ledger["attack"], ledger["defense"]
+        self.assertEqual((attack["episodes"], defense["episodes"]), (2, 1))
+        # Goal (scale 1): attack leads 1 + 4, teammates 2 + 3, defenders
+        # (3 + 4) + (1 + 2); defense lead 3, teammate 4, defenders 1 + 2.
+        self.assertEqual(
+            [attack[role]["goal"] for role in ("lead", "teammate", "defenders")], [5.0, 5.0, 10.0]
+        )
+        self.assertEqual(
+            [defense[role]["goal"] for role in ("lead", "teammate", "defenders")], [3.0, 4.0, 3.0]
+        )
+        self.assertEqual(defense["defenders"]["contact_charge"], 5 * 3.0)
+        # net = goal + shaping - the three charges = (1 + 2 - 3 - 4 - 5) x the robots' value.
+        self.assertEqual(defense["defenders"]["net"], -9 * 3.0)
+        self.assertNotIn("ledger", summarize(contact_episodes([50], [0.0]), step_dt=0.02)["selfplay"])
+
     def test_contact_share_pools_robot_seconds(self) -> None:
         """The audit's example: a 1 s episode without contact and a 20 s
         one with 0.4 s of contact per robot.  The robots touched for 1.90%

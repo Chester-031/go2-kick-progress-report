@@ -130,6 +130,20 @@ class TeamTrainLoopTest(unittest.TestCase):
                 self.assertTrue(torch.equal(last["best_state_dict"][name], value), name)
             self.assertEqual(last["gate_state"]["opponent"], len(promoted))
 
+            # Self-play summaries carry pooled contact sums and the per-role
+            # reward ledger (all draws here: robots walk off the field).
+            selfplay = [record["summary"]["selfplay"] for record in records if "selfplay" in record["summary"]]
+            self.assertTrue(selfplay)
+            for part in selfplay:
+                self.assertGreater(part["robot_seconds"], 0.0)
+                self.assertIn("teammate_contact_share_episode_mean", part)
+            attack = [part["ledger"]["attack"] for part in selfplay if "attack" in part.get("ledger", {})]
+            self.assertTrue(attack)
+            for ledger in attack:
+                self.assertEqual(set(ledger), {"episodes", "lead", "teammate", "defenders"})
+                self.assertEqual(ledger["lead"]["goal"], 0.0)
+                self.assertNotEqual(ledger["lead"]["shaping"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

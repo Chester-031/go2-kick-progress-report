@@ -211,6 +211,7 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
     import torch
 
     from .team_adr import DEFENSE, EVAL, KINDS, NUM_ROBOTS, PROBE, RED, SELFPLAY
+    from .team_env import LEDGER
 
     def speed_by_role(rows: torch.Tensor) -> dict[str, float]:
         """Mean base speed of the lead attacker, its teammate and the two
@@ -227,6 +228,30 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
             "teammate": float(speed[index, lead ^ 1].mean()),
             "defenders": float(((speed[index, defenders] + speed[index, defenders + 1]) / 2).mean()),
         }
+
+    def ledger_by_role(rows: torch.Tensor) -> dict[str, Any]:
+        """The discounted reward ledger (``team_env.LEDGER``: goal reward,
+        shaping, and the touchdown, floor and robot-contact charges, each
+        tick discounted to the episode's start) of the lead attacker, its
+        teammate and the two defenders, summed over episodes ``rows`` (all
+        with a lead attacker; the defenders' over both robots), with
+        ``net`` = goal + shaping - charges: whether defending pays."""
+
+        lead = episodes["lead_robot"][rows]
+        index = torch.arange(int(rows.numel()))
+        defenders = 2 * (1 - lead // 2)
+        ledger: dict[str, Any] = {"episodes": int(rows.numel())}
+        for role, slots in (("lead", (lead,)), ("teammate", (lead ^ 1,)), ("defenders", (defenders, defenders + 1))):
+            sums = {
+                name: float(sum(episodes[f"ledger_{name}"][rows][index, slot].double().sum() for slot in slots))
+                for name in LEDGER
+            }
+            sums["net"] = (
+                sums["goal"] + sums["shaping"] - sums["touchdown_charge"] - sums["floor_charge"]
+                - sums["contact_charge"]
+            )
+            ledger[role] = sums
+        return ledger
 
     if not episodes:
         return {"episodes": 0}
@@ -293,6 +318,14 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
             on_defense = episodes["probe_knob"][rows] == DEFENSE
             if bool(on_defense.any()):
                 part["defense_probe_success"] = float((~scored[on_defense]).float().mean())
+            # What each role earned and paid, in attack and in defense episodes.
+            if "ledger_goal" in episodes:
+                selfplay_rows = torch.nonzero(rows).flatten()
+                part["ledger"] = {
+                    label: ledger_by_role(selfplay_rows[keep])
+                    for label, keep in (("attack", knob), ("defense", defense))
+                    if bool(keep.any())
+                }
         if index == PROBE:
             part["success"] = part["red_goal"]
         if index == EVAL:

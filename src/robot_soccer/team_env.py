@@ -101,6 +101,9 @@ TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
 # single-robot policy playing here is shown zeros there.
 SINGLE_ROBOT_OPPONENT_COLUMNS = slice(60, 65)
 OUTCOMES = ("red_goal", "blue_goal", "boundary", "timeout")
+# The parts of a robot's discounted episode reward the episode records keep
+# (``ledger_<name>``): reward = goal + shaping - the three charges.
+LEDGER = ("goal", "shaping", "touchdown_charge", "floor_charge", "contact_charge")
 # A robot touches the ball when the ball's centre is this close to one of
 # its body origins (``TeamSoccerEnv._near_ball``).
 TOUCH_DISTANCE_M = 0.21
@@ -226,6 +229,13 @@ class TeamSoccerEnv:
         self.opponent_contact_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
         # How far each robot's base has walked this episode (statue robots: 0).
         self.travel = torch.zeros(n, NUM_ROBOTS, device=self.device)
+        # Each robot's reward this episode split into its parts, every tick
+        # discounted to the episode's start with the shaping's per-tick
+        # gamma (the PPO discount): goal reward, shaping, and the charges
+        # (positive amounts taken) for touchdowns, time on the floor and
+        # robot contact.  Logged only (``LEDGER``); the reward is unchanged.
+        self.ledger_gamma = float(shaping.gamma)
+        self.ledger = {name: torch.zeros(n, NUM_ROBOTS, device=self.device) for name in LEDGER}
         self.reset_tags: dict[str, torch.Tensor] = {}
         # Robot-steps where the blow-up guard bit, since construction.
         self.observation_clips = 0
@@ -308,6 +318,8 @@ class TeamSoccerEnv:
         self.teammate_contact_seconds[ids] = 0.0
         self.opponent_contact_seconds[ids] = 0.0
         self.travel[ids] = 0.0
+        for value in self.ledger.values():
+            value[ids] = 0.0
         # Sensor resets last: reading sensor data after them would restore
         # the previous episode's terminal contacts.
         for sensor in self.link_contacts:
@@ -437,6 +449,17 @@ class TeamSoccerEnv:
             raise RuntimeError("non-finite reward")
         self.shaping_return += shaping
         self.motion_cost += self._motion_cost()
+        # This tick's parts, discounted to the episode's start (tick t of the
+        # episode by gamma^(t-1)).
+        discount = (self.ledger_gamma ** (self.episode_length - 1).float())[:, None]
+        for name, part in (
+            ("goal", goal_reward),
+            ("shaping", shaping),
+            ("touchdown_charge", self.floor_contact_penalty * touchdown.float()),
+            ("floor_charge", self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()),
+            ("contact_charge", contact_charge),
+        ):
+            self.ledger[name] += discount * part
 
         done_ids = torch.nonzero(done).flatten()
         episodes: dict[str, torch.Tensor] = {}
@@ -462,6 +485,7 @@ class TeamSoccerEnv:
                 "teammate_contact_seconds": self.teammate_contact_seconds[done_ids],
                 "opponent_contact_seconds": self.opponent_contact_seconds[done_ids],
                 "travel_m": self.travel[done_ids],
+                **{f"ledger_{name}": value[done_ids] for name, value in self.ledger.items()},
                 **{name: value[done_ids] for name, value in self.reset_tags.items()},
             }
             episodes = {name: value.cpu() for name, value in columns.items()}

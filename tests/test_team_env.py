@@ -9,7 +9,7 @@ import torch
 
 from robot_soccer.shaping import PotentialShaping, ShapingWeights
 from robot_soccer.team_adr import TeamADR
-from robot_soccer.team_env import ROBOT_CONTACT_SENSORS, TeamSoccerEnv
+from robot_soccer.team_env import LEDGER, ROBOT_CONTACT_SENSORS, TeamSoccerEnv
 from robot_soccer.task_limits import GOAL_CENTER_X_M
 from tests.fake_team_scene import FakeTeamScene
 
@@ -74,6 +74,48 @@ class MotionCostTest(unittest.TestCase):
         torch.testing.assert_close(rewards[0], rewards[1])
         self.assertEqual(float(records[0]["motion_cost"][0, 0]), 0.0)
         self.assertGreater(float(records[1]["motion_cost"][0, 0]), 0.0)
+
+
+class LedgerTest(unittest.TestCase):
+    """Episodes record each robot's reward split into goal, shaping and
+    the three charges, every tick discounted to the episode's start: the
+    parts add up to the discounted reward the robot was paid."""
+
+    def test_the_ledger_splits_the_discounted_reward(self) -> None:
+        gamma, dt = 0.99, 0.02
+        scene = FakeTeamScene(num_envs=2)
+        env = TeamSoccerEnv(
+            scene=scene,
+            reset_sampler=TeamADR(num_envs=2, num_versus_best_envs=0, seed=5),
+            shaping=PotentialShaping(ShapingWeights(), gamma=gamma),
+            floor_contact_penalty=1.0,
+            floor_contact_penalty_per_second=2.0,
+            robot_contact_penalty_per_second=0.5,
+        )
+        # In env 0, robot 1 lies on the floor and robots 0 and 3 touch;
+        # robot 2 walks, so the shaping changes.
+        scene.robots[1].data.body_pos_w[0, :, 2] = 0.05
+        scene.press(0, 0, "Head_upper", 3, "base", 30.0)
+        scene.robot_velocity_xy[0, 2] = torch.tensor([0.5, 0.0])
+        rewards = [env.step(STAND)[1][0] for _ in range(2)]
+        shoot_at_red_goal(scene, env, 0)
+        _, reward, done, extras = env.step(STAND)
+        rewards.append(reward[0])
+        self.assertEqual(done.tolist(), [True, False])
+        ledger = {name: extras["episodes"][f"ledger_{name}"][0] for name in LEDGER}
+
+        paid = sum(gamma**tick * value for tick, value in enumerate(rewards))
+        parts = ledger["goal"] + ledger["shaping"] - ledger["touchdown_charge"] - ledger["floor_charge"]
+        torch.testing.assert_close(parts - ledger["contact_charge"], paid)
+        three_ticks = 1.0 + gamma + gamma**2
+        torch.testing.assert_close(ledger["goal"], torch.tensor([1.0, 1.0, -1.0, -1.0]) * gamma**2)
+        torch.testing.assert_close(ledger["touchdown_charge"], torch.tensor([0.0, 1.0, 0.0, 0.0]))
+        torch.testing.assert_close(ledger["floor_charge"], torch.tensor([0.0, 2.0 * dt * three_ticks, 0.0, 0.0]))
+        contact = 0.5 * dt * three_ticks
+        torch.testing.assert_close(ledger["contact_charge"], torch.tensor([contact, 0.0, 0.0, contact]))
+        self.assertNotEqual(float(ledger["shaping"][2]), 0.0)
+        # A new episode starts a new ledger.
+        torch.testing.assert_close(env.ledger["goal"][0], torch.zeros(4))
 
 
 class FloorContactTest(unittest.TestCase):

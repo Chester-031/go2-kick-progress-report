@@ -95,8 +95,10 @@ beat defenders.
 Starts that do not fit (robots off the field, closer than
 ``ROBOT_SEPARATION_M`` to each other or closer than
 ``ROBOT_BALL_CLEARANCE_M`` to the ball) are redrawn, except a probe's
-pinned value.  A probe still unplaceable after that becomes a match; any
-other start that does not fit takes a match start.
+pinned value.  A probe still unplaceable after that counts as a failure at
+its edge (attack probes in versus-best slots and defense probes in
+self-play alike) and becomes a match; any other start that does not fit
+takes a match start.
 
 Every start carries tags that come back in the finished-episode records:
 ``kind``, ``defense`` (a defense episode), ``advantaged_team`` (the
@@ -662,8 +664,12 @@ class TeamADR:
         symmetric_kind = kind == MATCH
         legal = fits | symmetric_kind
         stuck_probe = ~legal & (kind == PROBE)
+        # A defense probe that does not fit fails at its defense edge too,
+        # before the fallback start below clears its flags (otherwise an
+        # edge where defenders cannot be placed never hears back).
+        stuck = stuck_probe | (~legal & defense_probe)
         for index, side, pinned_revision in zip(
-            knob[stuck_probe].tolist(), edge[stuck_probe].tolist(), revision[stuck_probe].tolist()
+            knob[stuck].tolist(), edge[stuck].tolist(), revision[stuck].tolist()
         ):
             self._period_unplaced[index, side] += 1
             # Earlier failures of this batch may already have moved the edge.

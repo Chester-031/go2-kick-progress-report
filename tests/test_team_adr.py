@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import unittest
+from unittest import mock
 
 import torch
 
+from robot_soccer import team_adr
 from robot_soccer.adr import LOWER, UPPER
 from robot_soccer.league import BestPolicyGate, MatchRecord, match_scores
 from robot_soccer.metrics import initial_geometry
@@ -482,6 +484,62 @@ class DefenseStartTest(unittest.TestCase):
         edge = start.tags["probe_edge"][probe]
         torch.testing.assert_close(pinned[edge == UPPER], torch.full_like(pinned[edge == UPPER], 0.6))
         torch.testing.assert_close(pinned[edge == LOWER], torch.zeros_like(pinned[edge == LOWER]))
+
+    def test_a_defense_probe_that_cannot_be_placed_fails_at_its_edge(self) -> None:
+        """Like an attack probe: a defense probe whose defenders do not fit
+        counts as a failure (and an unplaced probe) at its defense edge
+        before it falls back to a plain start, instead of vanishing."""
+
+        def ready() -> TeamADR:
+            adr = TeamADR(num_envs=1000, num_versus_best_envs=0, seed=12, defense_share=1.0, buffer_size=10**6)
+            defense_ready(adr)
+            adr.set_range("defender_spot_distance_m", 0.0, 0.6)
+            return adr
+
+        def defense_edges(adr: TeamADR) -> dict:
+            return adr.take_period_metrics()["knobs"]["defender_spot_distance_m"]
+
+        # Same seed, defenders placed as usual: how many defense probes are drawn.
+        twin = ready()
+        drawn = twin(torch.arange(1000))
+        twin_edges = defense_edges(twin)
+        attempted = int((drawn.tags["probe_knob"] == DEFENSE).sum()) + sum(
+            twin_edges[name]["unplaced_probes"] for name in ("low_edge", "high_edge")
+        )
+        self.assertGreater(attempted, 300)
+
+        real = team_adr.team_starts
+
+        def defenders_never_fit(*args, **kwargs):
+            *placed, legal = real(*args, **kwargs)
+            defense = kwargs.get("defense")
+            return (*placed, legal if defense is None else legal & ~defense)
+
+        adr = ready()
+        with mock.patch.object(team_adr, "team_starts", defenders_never_fit):
+            start = adr(torch.arange(1000))
+        self.assertFalse(bool(start.tags["defense"].any()))
+        self.assertFalse(bool((start.tags["probe_knob"] == DEFENSE).any()))
+        edges = defense_edges(adr)
+        self.assertEqual(sum(edges[name]["unplaced_probes"] for name in ("low_edge", "high_edge")), attempted)
+        self.assertEqual(sum(edges[name]["buffered"] for name in ("low_edge", "high_edge")), attempted)
+        self.assertEqual(int(adr._buffer_successes[DEFENSE].sum()), 0)
+
+    def test_unplaceable_defense_probes_narrow_their_edge(self) -> None:
+        adr = TeamADR(num_envs=1000, num_versus_best_envs=0, seed=13, defense_share=1.0, buffer_size=8)
+        defense_ready(adr)
+        adr.set_range("defender_spot_distance_m", 0.0, 0.6)
+        real = team_adr.team_starts
+
+        def defenders_never_fit(*args, **kwargs):
+            *placed, legal = real(*args, **kwargs)
+            defense = kwargs.get("defense")
+            return (*placed, legal if defense is None else legal & ~defense)
+
+        with mock.patch.object(team_adr, "team_starts", defenders_never_fit):
+            adr(torch.arange(1000))
+        self.assertLess(adr.ranges()[DEFENSE, UPPER].item(), 0.6)
+        self.assertEqual(adr.take_period_metrics()["knobs"]["defender_spot_distance_m"]["high_edge"]["moves"], -1)
 
 
 class TeamADRTest(unittest.TestCase):

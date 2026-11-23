@@ -271,6 +271,95 @@ class ContactLimitTest(unittest.TestCase):
         self.assertAlmostEqual(study.best_trial.user_attrs["teammate_contact_share"], 0.10)
 
 
+class FakeProcess:
+    """A trial's child process: running for ``polls_running`` polls, then
+    exited with status 0; a SIGTERM that reaches it ends it with -15."""
+
+    def __init__(self, polls_running: int) -> None:
+        self.pid = 4242
+        self.returncode: int | None = None
+        self.polls = 0
+        self.polls_running = polls_running
+        self.terminated = False
+
+    def poll(self) -> int | None:
+        self.polls += 1
+        if self.returncode is None and self.polls > self.polls_running:
+            self.returncode = 0
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            self.returncode = -15 if self.terminated else 0
+        return self.returncode
+
+
+class TrialExitRaceTest(unittest.TestCase):
+    """The worker sleeps between polls, so a child can finish normally just
+    before the worker reads its last records and asks the pruner."""
+
+    RECORDS = [
+        dict(
+            record(i, {"0.25": (10, 0.25), "0.5": (10, 0.25), "1": (10, 0.25)}),
+            timing={"rollout_seconds": 50.0, "update_seconds": 10.0},
+        )
+        for i in range(1, 11)
+    ]
+
+    def run_trial(self, process: FakeProcess, killpg) -> optuna.trial.FrozenTrial:
+        import argparse
+        import tempfile
+        from unittest import mock
+
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        study = optuna.create_study(direction="maximize")
+        records = self.RECORDS
+
+        class Reader:
+            def __init__(self, path) -> None:
+                del path
+
+            def update(self) -> list[dict]:
+                return records
+
+        with tempfile.TemporaryDirectory() as root:
+            args = argparse.Namespace(
+                max_minibatch_samples=tune.MINIBATCH_LIMIT, out_dir=Path(root), python="python", control="velocity",
+                opponent=Path("frozen.pt"), budget_hours=1.0, poll_seconds=120.0, startup_seconds=2400.0,
+                max_contact_share=None, study=study,
+            )
+            with mock.patch.object(tune.subprocess, "Popen", return_value=process), mock.patch.object(
+                tune, "MetricsReader", Reader
+            ), mock.patch.object(tune.time, "sleep"), mock.patch.object(
+                tune.os, "killpg", side_effect=killpg
+            ), mock.patch.object(optuna.trial.Trial, "should_prune", return_value=True):
+                tune.run_trial(study.ask(), args)
+        return study.trials[0]
+
+    def test_a_child_that_finished_while_the_worker_slept_completes(self) -> None:
+        signals: list[int] = []
+        trial = self.run_trial(FakeProcess(polls_running=1), lambda pid, number: signals.append(number))
+        self.assertEqual(trial.state, optuna.trial.TrialState.COMPLETE)
+        self.assertAlmostEqual(trial.value, 0.25)
+        self.assertEqual(signals, [])
+
+    def test_a_process_group_gone_before_the_signal_completes(self) -> None:
+        def gone(pid: int, number: int) -> None:
+            raise ProcessLookupError(pid)
+
+        trial = self.run_trial(FakeProcess(polls_running=10**6), gone)
+        self.assertEqual(trial.state, optuna.trial.TrialState.COMPLETE)
+
+    def test_a_running_trial_is_still_pruned(self) -> None:
+        process = FakeProcess(polls_running=10**6)
+
+        def terminate(pid: int, number: int) -> None:
+            process.terminated = True
+
+        trial = self.run_trial(process, terminate)
+        self.assertEqual(trial.state, optuna.trial.TrialState.PRUNED)
+
+
 class ScoreTest(unittest.TestCase):
     def test_score_pools_each_difficulty_over_the_last_fifth(self) -> None:
         records = [record(i, {"0.25": (10, 0.0), "0.5": (10, 0.0), "1": (10, 0.0)}) for i in range(1, 81)]

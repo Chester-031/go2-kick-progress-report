@@ -302,6 +302,17 @@ def record_contact(trial: optuna.trial.Trial, records: list[dict[str, Any]], max
         trial.set_constraint("contact_share", sum(shares.values()) - max_contact_share)
 
 
+def signal_group(process: subprocess.Popen, signal_number: int) -> bool:
+    """Send ``signal_number`` to a trial's process group; False when the
+    group is already gone (the child exited between the last poll and now)."""
+
+    try:
+        os.killpg(process.pid, signal_number)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
     params = suggest(trial, args.max_minibatch_samples)
     output = args.out_dir / f"trial_{trial.number:03d}"
@@ -326,11 +337,15 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
         while process.poll() is None:
             time.sleep(args.poll_seconds)
             records = reader.update()
+            # The child may have finished while the worker slept: a natural
+            # exit takes the completion path below, never the prune or kill.
+            if process.poll() is not None:
+                break
             if not records:
                 # Isaac sometimes hangs at startup: give up on this launch.
                 if time.monotonic() - started > args.startup_seconds:
                     print(f"[tune] trial {trial.number}: no iteration after {args.startup_seconds} s", flush=True)
-                    os.killpg(process.pid, signal.SIGKILL)
+                    signal_group(process, signal.SIGKILL)
                     process.wait(timeout=120)
                 continue
             trial.report(score(records), int(trained_minutes(records)))
@@ -342,9 +357,11 @@ def run_trial(trial: optuna.trial.Trial, args: argparse.Namespace) -> None:
                 and sum(contact_shares(records).values()) <= args.max_contact_share
             )
             if trial.should_prune() and not within_limit:
-                os.killpg(process.pid, signal.SIGTERM)
+                delivered = signal_group(process, signal.SIGTERM)
                 process.wait(timeout=120)
-                pruned = True
+                # A child that exited by itself just before the signal (group
+                # already gone, or exit status 0) completed: not pruned.
+                pruned = delivered and process.returncode != 0
                 break
     records = reader.update()
     record_contact(trial, records, args.max_contact_share)

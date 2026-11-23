@@ -253,6 +253,16 @@ class TeamSoccerEnv:
                 "[team_env] scene step: "
                 + ("stock (" + self.scene_step_fallback + ")" if step is None else "fast")
                 + ("" if step is None else f", commands {'computed' if step.compute_commands else 'skipped (inert)'}")
+                + (
+                    ""
+                    if step is None
+                    else ", observation pass "
+                    + (
+                        f"run ({step.observation_fallback})"
+                        if step.observation_generator is None
+                        else f"skipped (RNG offset +{step.observation_offset})"
+                    )
+                )
                 + f"; robot-robot contacts read from PhysX: {sum(read is not None for row in direct for read in row)}"
                 + f", sensors out of the scene loops: {self.detached_sensors}",
                 flush=True,

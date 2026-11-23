@@ -19,7 +19,17 @@ task reads; anywhere else the stock code runs.
     command made inert (``direct_env_cfg``: every range 0, no heading, the
     next resample further away than an episode lasts): it then keeps every
     command at zero whether computed or not, and computing it only
-    accumulates unread error metrics (with two host syncs a tick).
+    accumulates unread error metrics (with two host syncs a tick);
+  * the observation pass at the end of the step, whose result nobody reads
+    (``TeamSoccerEnv`` computes the observation again after its resets).
+    Its only lasting effect is the random numbers its noise draws from the
+    CUDA generator, so instead the generator's Philox offset moves on by
+    exactly what that pass consumes (measured at start-up, and checked
+    there: a pass after a skipped one must equal a pass after a computed
+    one, bit for bit; otherwise the pass runs).  The data the pass reads are
+    caches each refreshed from PhysX before any write to that robot
+    (``write_*_to_sim`` reads the cache before writing), so where they are
+    first read does not change their values.
 
 - ``force_matrix_reader``: a robot-robot contact sensor's force matrix
   read straight from its PhysX contact view.  Isaac Lab's sensor refreshes
@@ -33,6 +43,7 @@ task reads; anywhere else the stock code runs.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Iterable
 
 import torch
@@ -94,14 +105,65 @@ def _inert_command(term: Any, longest_episode_s: float) -> bool:
     )
 
 
+def observation_rng_skip(manager: Any, device: torch.device) -> tuple[torch.Generator | None, int, str]:
+    """``(generator, offset, "")`` when skipping a pass of the observation
+    ``manager`` is the same as running it and discarding the result, once
+    ``generator``'s Philox offset is moved on by ``offset``; else
+    ``(None, 0, why)``.  Runs the pass three times to check (with the
+    generator's state restored after)."""
+
+    for group, cfgs in manager._group_obs_term_cfgs.items():
+        if not manager._group_obs_concatenate[group]:
+            return None, 0, f"observation group {group} is not concatenated"
+        for cfg in cfgs:
+            if not inspect.isfunction(cfg.func):
+                return None, 0, f"observation term {cfg.func!r} keeps state"
+            if cfg.modifiers or cfg.history_length > 0:
+                return None, 0, "an observation term has modifiers or history"
+            if cfg.noise is not None and not inspect.isfunction(cfg.noise.func):
+                return None, 0, "an observation noise model keeps state"
+    if getattr(manager, "_group_obs_class_modifiers", None):
+        return None, 0, "the observation manager has class modifiers"
+    if device.type != "cuda":
+        return None, 0, f"observations on {device}"
+    generator = torch.cuda.default_generators[device.index if device.index is not None else torch.cuda.current_device()]
+    state = generator.get_state()
+    try:
+        start = generator.get_offset()
+        manager.compute()
+        offset = generator.get_offset() - start
+        after_computed = manager.compute()
+        generator.set_offset(start + offset)
+        after_skipped = manager.compute()
+        same = generator.get_offset() == start + 2 * offset and list(after_computed) == list(after_skipped)
+        same = same and all(torch.equal(after_computed[name], after_skipped[name]) for name in after_computed)
+    finally:
+        generator.set_state(state)
+    if not same:
+        return None, 0, "a pass after a skipped one differs from a pass after a computed one"
+    return generator, int(offset), ""
+
+
 class SceneStep:
     """``ManagerBasedRLEnv.step`` without the managers whose results the
     2v2 task never reads (see the module docstring).  Build with
     ``attach``; call with the ``[N, 48]`` actions."""
 
-    def __init__(self, env: Any, *, compute_commands: bool) -> None:
+    def __init__(
+        self,
+        env: Any,
+        *,
+        compute_commands: bool,
+        observation_generator: torch.Generator | None = None,
+        observation_offset: int = 0,
+        observation_fallback: str = "",
+    ) -> None:
         self.env = env
         self.compute_commands = compute_commands
+        # None: run the observation pass (why: ``observation_fallback``).
+        self.observation_generator = observation_generator
+        self.observation_offset = observation_offset
+        self.observation_fallback = observation_fallback
 
     @classmethod
     def attach(cls, scene: Any, *, longest_episode_s: float) -> tuple[SceneStep | None, str]:
@@ -122,7 +184,17 @@ class SceneStep:
                 return None, f"the scene's {manager} has terms {list(terms)}"
         terms = list(scene.command_manager._terms.values())
         compute_commands = not all(_inert_command(term, longest_episode_s) for term in terms)
-        return cls(scene, compute_commands=compute_commands), ""
+        generator, offset, why = observation_rng_skip(scene.observation_manager, torch.device(scene.device))
+        return (
+            cls(
+                scene,
+                compute_commands=compute_commands,
+                observation_generator=generator,
+                observation_offset=offset,
+                observation_fallback=why,
+            ),
+            "",
+        )
 
     def __call__(self, action: torch.Tensor) -> None:
         env = self.env
@@ -146,4 +218,9 @@ class SceneStep:
             env.command_manager.compute(dt=env.step_dt)
         if "interval" in env.event_manager.available_modes:
             env.event_manager.apply(mode="interval", dt=env.step_dt)
-        env.obs_buf = env.observation_manager.compute()
+        if self.observation_generator is None:
+            env.obs_buf = env.observation_manager.compute()
+        else:
+            # The random numbers the unread observation pass would draw.
+            generator = self.observation_generator
+            generator.set_offset(generator.get_offset() + self.observation_offset)

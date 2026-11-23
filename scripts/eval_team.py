@@ -7,9 +7,13 @@ the opponent slot zeroed), both with their mean actions.  Each condition
 plays one episode in each of ``--episodes`` environment slots (the first
 episode of every slot, so quick outcomes are not over-counted):
 
-- ``adr``: the checkpoint's own ADR ranges at the time it was saved, the
-  attacking team (whose goal the ball and lead attacker are placed for)
-  chosen at random;
+- ``adr``: the start sampler the checkpoint trained on in its self-play
+  slots, rebuilt from its saved ADR state and the run's ``run_info.json``
+  (``--run-info``; ``TeamADR.training_sampler``): its design's placement
+  (``shared`` places every robot from the robot-ball range), its defense
+  episodes and their scoring bands, and only the stages it had opened,
+  drawn with the evaluation's own seed; the attacking team at random as in
+  training, and defense episodes reported apart as well;
 - ``d0.25``, ``d0.5``, ``d1``: the fixed evaluation difficulties of
   ``team_adr.TeamADR.difficulty_ranges``, attacking team at random;
 - ``field``: symmetric random starts over the whole field (the matches);
@@ -55,6 +59,9 @@ def main() -> None:
     parser.add_argument("--red-hz", type=int, default=50, help="red's decisions per second; must divide 100")
     parser.add_argument("--blue-hz", type=int, default=50, help="blue's decisions per second; must divide 100")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--run-info", type=Path, help="the red run's run_info.json for the adr condition (default: beside --red)"
+    )
     from isaaclab.app import AppLauncher
 
     AppLauncher.add_app_launcher_args(parser)
@@ -76,13 +83,32 @@ def main() -> None:
     count = args.episodes
     # Reconfigured per condition below; one environment serves them all.
     adr = TeamADR(num_envs=count, num_versus_best_envs=0, seed=args.seed, lead_stages=(), design="staged")
+    red_adr_state = torch.load(args.red, map_location="cpu", weights_only=True)["adr_state"]
+    saved_ranges = red_adr_state["ranges"]
+    training_adr = None
+    training_settings: dict = {}
+    if "adr" in args.conditions.split(","):
+        # The red run's own self-play sampler, with this evaluation's seed.
+        run_info_path = args.run_info or args.red.parent / "run_info.json"
+        run_info = json.loads(run_info_path.read_text()) if run_info_path.exists() else {}
+        if not run_info:
+            print(f"[eval_team] no {run_info_path}: adr uses the run's defaults and the checkpoint's design", flush=True)
+        training_adr = TeamADR.training_sampler(red_adr_state, run_info, num_envs=count, seed=args.seed)
+        training_settings = {
+            "run_info": str(run_info_path) if run_info else None,
+            "design": training_adr.design,
+            "defense_share": training_adr.defense_share,
+            "probe_share": training_adr.probe_share,
+            "lead_stage": training_adr.lead_stage,
+            "defense_active": training_adr.defense_active,
+            "seed": args.seed,
+        }
     cfg = team_soccer_env_cfg(control=args.control, num_envs=count, seed=args.seed, device=args.device)
     cfg.decimation = 200 // EVAL_TICK_HZ
     scene = ManagerBasedRLEnv(cfg=cfg)
     env = TeamSoccerEnv(scene=scene, reset_sampler=adr, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))
     red, red_inputs = frozen_actor(args.red, args.device)
     blue, blue_inputs = frozen_actor(args.blue, args.device)
-    saved_ranges = torch.load(args.red, map_location="cpu", weights_only=True)["adr_state"]["ranges"]
 
     def act(actor: torch.nn.Module, inputs: int, observation: torch.Tensor) -> torch.Tensor:
         flat = observation[..., :inputs].reshape(-1, inputs)
@@ -93,12 +119,11 @@ def main() -> None:
 
     results: dict[str, dict] = {}
     for condition in args.conditions.split(","):
-        # Every slot a self-play slot (ADR ranges), an evaluation slot
-        # (one fixed difficulty) or a match slot (whole field).
+        # Every slot a self-play slot (the run's own sampler), an evaluation
+        # slot (one fixed difficulty) or a match slot (whole field).
+        env.reset_sampler = adr
         if condition == "adr":
-            adr.first_versus_best_env = adr.first_eval_env = count
-            for parameter, (low, high) in zip(PARAMETERS, saved_ranges):
-                adr.set_range(parameter.name, low, high)
+            env.reset_sampler = training_adr
         elif condition.startswith("d"):
             adr.first_versus_best_env = adr.first_eval_env = 0
             adr.eval_difficulties = (float(condition[1:]),)
@@ -115,6 +140,7 @@ def main() -> None:
         env._reset_idx(torch.arange(count, device=env.device))
         observation = env._observe()
         attacking = env.reset_tags["advantaged_team"].clone().cpu()
+        defending = env.reset_tags["defense"].clone().cpu()
         lead = env.reset_tags["lead_robot"].clone()
         solo = condition.startswith("solo")
         outcome: dict[int, tuple[bool, bool]] = {}
@@ -156,7 +182,8 @@ def main() -> None:
                         )
         summary: dict[str, dict] = {}
         for label, keep in (("all", lambda slot: True), ("red_attacks", lambda slot: int(attacking[slot]) == RED),
-                            ("blue_attacks", lambda slot: int(attacking[slot]) == 1 - RED)):
+                            ("blue_attacks", lambda slot: int(attacking[slot]) == 1 - RED),
+                            ("defense", lambda slot: bool(defending[slot]))):
             rows = [outcome[slot] for slot in range(count) if keep(slot)]
             if not rows:
                 continue
@@ -184,7 +211,8 @@ def main() -> None:
         print(f"[eval_team] {condition:6s} {line}", flush=True)
     args.out.write_bytes(
         (json.dumps({"red": str(args.red), "blue": str(args.blue), "red_hz": args.red_hz, "blue_hz": args.blue_hz,
-                     "ranges": saved_ranges, "results": results}, indent=2) + "\n").encode("utf-8")
+                     "ranges": saved_ranges, "adr_sampler": training_settings, "results": results},
+                    indent=2) + "\n").encode("utf-8")
     )
     print(f"[eval_team] wrote {args.out}", flush=True)
     env.close()

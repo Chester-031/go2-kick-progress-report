@@ -678,6 +678,55 @@ class TeamADRTest(unittest.TestCase):
         self.assertTrue(torch.equal(adr(torch.arange(8)).robot_xy, other(torch.arange(8)).robot_xy))
 
 
+class TrainingSamplerTest(unittest.TestCase):
+    """``scripts/eval_team.py``'s ``adr`` condition plays the starts the
+    checkpoint trained on, not the staged sampler with its ranges."""
+
+    @staticmethod
+    def trained() -> tuple[TeamADR, dict]:
+        adr = TeamADR(
+            num_envs=64, num_versus_best_envs=16, num_eval_envs=16, design="shared", defense_share=0.3,
+            probe_share=0.4, seed=21,
+        )
+        defense_ready(adr)
+        adr.set_range("defender_spot_distance_m", 0.0, 0.5)
+        run_info = {
+            "adr_design": "shared",
+            "defense_share": 0.3,
+            "arguments": {"adr_probe_share": "0.4", "adr_buffer_size": "32", "adr_low_threshold": "0.25",
+                          "adr_high_threshold": "0.45"},
+        }
+        return adr, run_info
+
+    def test_rebuilds_the_run_sampler_from_its_checkpoint(self) -> None:
+        trained, run_info = self.trained()
+        sampler = TeamADR.training_sampler(trained.state_dict(), run_info, num_envs=500, seed=990001)
+        self.assertEqual((sampler.design, sampler.placement), ("shared", "shared"))
+        self.assertAlmostEqual(sampler.defense_share, 0.3)
+        self.assertAlmostEqual(sampler.probe_share, 0.4)
+        self.assertEqual((sampler.buffer_size, sampler.low_threshold, sampler.high_threshold), (32, 0.25, 0.45))
+        self.assertEqual(sampler.lead_stage, trained.lead_stage)
+        self.assertTrue(torch.equal(sampler.ranges(), trained.ranges()))
+        self.assertTrue(torch.equal(sampler.scoring_band_high(), trained.scoring_band_high()))
+        self.assertTrue(sampler.defense_active)
+        start = sampler(torch.arange(500))
+        self.assertTrue(bool((start.tags["kind"] == SELFPLAY).all()))
+        share = float(start.tags["defense"].float().mean())
+        self.assertGreater(share, 0.2)
+        self.assertLess(share, 0.4)
+        # The evaluation's own seed, not the checkpoint's generator.
+        self.assertFalse(torch.equal(sampler.generator.get_state(), trained.generator.get_state()))
+        again = TeamADR.training_sampler(trained.state_dict(), run_info, num_envs=500, seed=990001)
+        self.assertTrue(torch.equal(again(torch.arange(500)).robot_xy, start.robot_xy))
+
+    def test_older_runs_fall_back_to_their_checkpoint_design(self) -> None:
+        staged = TeamADR(num_envs=8, num_versus_best_envs=0, design="staged", seed=3)
+        sampler = TeamADR.training_sampler(staged.state_dict(), {}, num_envs=8, seed=4)
+        self.assertEqual(sampler.design, "staged")
+        self.assertEqual(sampler.defense_share, 0.0)
+        self.assertFalse(sampler.lead_done)
+
+
 class BestPolicyGateTest(unittest.TestCase):
     def test_scores(self) -> None:
         episodes = match_episodes([True, False, False], [False, True, False])

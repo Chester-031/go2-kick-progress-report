@@ -879,6 +879,41 @@ class TeamADR:
             "generator_state": self.generator.get_state(),
         }
 
+    @classmethod
+    def training_sampler(
+        cls, adr_state: Mapping[str, Any], run_info: Mapping[str, Any], *, num_envs: int, seed: int
+    ) -> "TeamADR":
+        """The start sampler a ``team_train`` run used in its self-play
+        slots, rebuilt for ``num_envs`` self-play slots: the run's design,
+        defense share, probe share and ADR settings (its ``run_info.json``)
+        and the checkpoint's ranges, lead stage, scoring bands and edge
+        revisions (``adr_state``), so evaluating on "the checkpoint's own
+        ADR" plays the starts it trained on: shared placement, defense
+        episodes from the scoring band, and only the stages it had opened.
+        The generator is seeded with ``seed``, not restored, so evaluation
+        draws starts of its own."""
+
+        arguments = run_info.get("arguments", {})
+
+        def setting(name: str, default: Any) -> Any:
+            return run_info.get(name, arguments.get(name, default))
+
+        sampler = cls(
+            num_envs=num_envs,
+            num_versus_best_envs=0,
+            num_eval_envs=0,
+            design=str(adr_state.get("design", setting("adr_design", "staged"))),
+            defense_share=float(setting("defense_share", 0.0)),
+            probe_share=float(setting("adr_probe_share", 0.5)),
+            buffer_size=int(setting("adr_buffer_size", 64)),
+            low_threshold=float(setting("adr_low_threshold", 0.2)),
+            high_threshold=float(setting("adr_high_threshold", 0.4)),
+            seed=seed,
+        )
+        sampler.load_state_dict(adr_state)
+        sampler.generator.manual_seed(int(seed))
+        return sampler
+
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         if list(state["parameter_names"]) != [parameter.name for parameter in PARAMETERS]:
             raise ValueError("checkpoint ADR knobs differ from PARAMETERS")

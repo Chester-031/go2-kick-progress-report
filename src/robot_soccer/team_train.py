@@ -351,6 +351,7 @@ def run(args: argparse.Namespace) -> int:
 
     from isaaclab.envs import ManagerBasedRLEnv
 
+    from . import timing
     from .config import DIRECT_JOINT_TRAINING, POLICY_OBSERVATION_DIM
     from .league import BestPolicyGate, MatchRecord
     from .regularized_ppo import RegularizedPPO, magnet_coefficient
@@ -575,29 +576,36 @@ def run(args: argparse.Namespace) -> int:
             started = time.perf_counter()
             with torch.inference_mode():
                 for _ in range(args.steps_per_env):
-                    learner_action = algorithm.act(observation)
+                    with timing.section("act.learner"):
+                        learner_action = algorithm.act(observation)
                     action = torch.empty(num_envs, 4, 12, device=device)
                     action[:selfplay] = learner_action[: 4 * selfplay].reshape(selfplay, 4, 12)
                     action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + eval_envs, 2, 12)
-                    action[best_rows, 2:] = best.act(blue(env.observation, best_rows)).reshape(versus, 2, 12)
+                    with timing.section("act.blue"):
+                        action[best_rows, 2:] = best.act(blue(env.observation, best_rows)).reshape(versus, 2, 12)
                     if frozen is None:
                         action[eval_rows, 2:] = lagged.act(blue(env.observation, eval_rows)).reshape(eval_envs, 2, 12)
+                    _env_section = timing.section("env.step_held")
+                    _env_section.__enter__()
                     next_observation, reward, done, records = env.step_held(
                         action,
                         ticks=ticks,
                         tick_gamma=args.gamma,
                         every_tick=None if frozen is None else frozen_every_tick,
                     )
+                    _env_section.__exit__(None, None, None)
                     observation = TensorDict(
                         {"policy": learner(next_observation)}, batch_size=[learner_rows], device=device
                     )
                     row_done = learner(done[:, None].expand(num_envs, 4))
-                    algorithm.process_env_step(observation, learner(reward), row_done, {})
-                    for episodes in records:
-                        batches.append(episodes)
-                        adr.record(episodes)
-                        gate.record(episodes)
-                        evaluation.record(episodes)
+                    with timing.section("ppo.store"):
+                        algorithm.process_env_step(observation, learner(reward), row_done, {})
+                    with timing.section("records"):
+                        for episodes in records:
+                            batches.append(episodes)
+                            adr.record(episodes)
+                            gate.record(episodes)
+                            evaluation.record(episodes)
             rollout_seconds = time.perf_counter() - started
             # A PhysX failure (out of GPU memory: "Scene state is corrupted")
             # does not raise; the scene just stops updating and training goes
@@ -659,6 +667,7 @@ def run(args: argparse.Namespace) -> int:
                     # Counted in 50 Hz ticks, the physics simulated, at every --policy-hz.
                     "robot_steps_per_second": num_envs * 4 * args.steps_per_env * ticks
                     / (rollout_seconds + update_seconds),
+                    **({"sections": timing.take()} if timing.ENABLED else {}),
                 },
             }
             metrics_file.write(json.dumps(record, sort_keys=True) + "\n")

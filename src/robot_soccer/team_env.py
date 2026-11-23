@@ -59,6 +59,7 @@ from typing import Any, Callable
 
 import torch
 
+from . import timing
 from .config import POLICY_OBSERVATION_DIM, FieldGeometry
 from .contact import ROBOT_BODY_NAMES
 from .observations import build_entity_observation, world_to_body, yaw_from_quaternion_wxyz
@@ -276,8 +277,10 @@ class TeamSoccerEnv:
         count = int(ids.numel())
         if count == 0:
             return
-        self.scene._reset_idx(ids)
-        start = self.reset_sampler(ids)
+        with timing.section("env.reset.scene"):
+            self.scene._reset_idx(ids)
+        with timing.section("env.reset.sampler"):
+            start = self.reset_sampler(ids)
         origins = self.origins[ids]
         robot_xy = start.robot_xy.to(self.device)
         robot_yaw = start.robot_yaw.to(self.device)
@@ -393,8 +396,11 @@ class TeamSoccerEnv:
         before_ball = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
         before = self._shaping_state(before_robot, before_ball)
 
-        self.scene.step(actions.reshape(n, NUM_ROBOTS * 12).detach().clone())
+        with timing.section("env.physics"):
+            self.scene.step(actions.reshape(n, NUM_ROBOTS * 12).detach().clone())
         self.episode_length += 1
+        _post = timing.section("env.post")
+        _post.__enter__()
 
         after_robot = self._robot_state()
         ball_xy = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
@@ -462,6 +468,7 @@ class TeamSoccerEnv:
             self.ledger[name] += discount * part
 
         done_ids = torch.nonzero(done).flatten()
+        _post.__exit__(None, None, None)
         episodes: dict[str, torch.Tensor] = {}
         if done_ids.numel():
             outcome = torch.full_like(done_ids, OUTCOMES.index("timeout"))
@@ -488,9 +495,12 @@ class TeamSoccerEnv:
                 **{f"ledger_{name}": value[done_ids] for name, value in self.ledger.items()},
                 **{name: value[done_ids] for name, value in self.reset_tags.items()},
             }
-            episodes = {name: value.cpu() for name, value in columns.items()}
-            self._reset_idx(done_ids)
-        self.observation = self._observe()
+            with timing.section("env.episodes_cpu"):
+                episodes = {name: value.cpu() for name, value in columns.items()}
+            with timing.section("env.reset"):
+                self._reset_idx(done_ids)
+        with timing.section("env.observe"):
+            self.observation = self._observe()
         return self.observation, reward, done, {"episodes": episodes}
 
     def step_held(

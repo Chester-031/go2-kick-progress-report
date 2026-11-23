@@ -76,3 +76,13 @@ class GpuHeartbeat:
                 queued.popleft().synchronize()
             while queued:
                 queued.popleft().synchronize()
+
+
+def start_if_wanted(enabled: bool, device: str) -> GpuHeartbeat | None:
+    """The heartbeat for a training or evaluation process on ``device``:
+    started when ``enabled`` (``--gpu-heartbeat``, on by default) and the
+    device is CUDA, else None (CPU runs and tests need none)."""
+
+    if not enabled or not str(device).startswith("cuda"):
+        return None
+    return GpuHeartbeat(device).start()

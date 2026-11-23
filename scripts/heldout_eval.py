@@ -88,10 +88,9 @@ def main() -> None:
     from robot_soccer.team_env_cfg import team_soccer_env_cfg
     from robot_soccer.team_train import frozen_actor
 
-    if args.gpu_heartbeat and str(args.device).startswith("cuda"):
-        from robot_soccer.gpu_heartbeat import GpuHeartbeat
+    from robot_soccer.gpu_heartbeat import start_if_wanted
 
-        GpuHeartbeat(args.device).start()
+    start_if_wanted(args.gpu_heartbeat, args.device)
     bank = heldout_bank(conditions, args.starts, args.seed_base)
     count = int(bank.robot_xy.shape[0])
     sampler = BankSampler(bank)

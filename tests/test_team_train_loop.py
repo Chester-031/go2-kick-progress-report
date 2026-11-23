@@ -19,7 +19,7 @@ import torch
 import rsl_rl.runners  # noqa: F401
 import tensordict  # noqa: F401
 
-from robot_soccer import league, runtime, shaping, team_adr, team_env, team_train  # noqa: F401
+from robot_soccer import gpu_heartbeat, league, runtime, shaping, team_adr, team_env, team_train  # noqa: F401
 from robot_soccer.regularized_ppo import RegularizedPPO
 from tests.fake_team_scene import FakeTeamScene
 
@@ -87,11 +87,14 @@ def run_fake(output: Path, *extra: str) -> list[dict[str, torch.Tensor]]:
         before_update.append({name: value.detach().clone() for name, value in self.policy.state_dict().items()})
         return original(self)
 
+    heartbeat = mock.Mock(wraps=gpu_heartbeat.start_if_wanted)
     with mock.patch.dict(sys.modules, fake_isaac_modules()), mock.patch.object(
         RegularizedPPO, "update", recording_update
-    ):
+    ), mock.patch.object(gpu_heartbeat, "start_if_wanted", heartbeat):
         if team_train.run(arguments(output, *extra)) != 0:
             raise AssertionError("team_train.run failed")
+    # The trainer asks for the heartbeat (on by default; a no-op on CPU).
+    heartbeat.assert_called_once_with(True, "cpu")
     return before_update
 
 
@@ -129,6 +132,8 @@ class TeamTrainLoopTest(unittest.TestCase):
             for name, value in latest["model_state_dict"].items():
                 self.assertTrue(torch.equal(last["best_state_dict"][name], value), name)
             self.assertEqual(last["gate_state"]["opponent"], len(promoted))
+            info = json.loads((output / "run_info.json").read_text())
+            self.assertEqual((info["arguments"]["gpu_heartbeat"], info["gpu_heartbeat"]), ("True", False))
 
             # Self-play summaries carry pooled contact sums and the per-role
             # reward ledger (all draws here: robots walk off the field).

@@ -244,6 +244,31 @@ class SummaryTest(unittest.TestCase):
         )
         self.assertAlmostEqual(summary["probe"]["success"], 1.0)
 
+class GpuHeartbeatTest(unittest.TestCase):
+    """Torch cancels A100 jobs under 50% GPU utilization; 2v2 training
+    keeps a heartbeat kernel running unless told not to."""
+
+    def test_on_by_default(self) -> None:
+        from robot_soccer.team_train import _parser
+
+        self.assertTrue(_parser().parse_args(["--output-dir", "run"]).gpu_heartbeat)
+        self.assertFalse(_parser().parse_args(["--output-dir", "run", "--no-gpu-heartbeat"]).gpu_heartbeat)
+
+    def test_starts_only_on_cuda_when_enabled(self) -> None:
+        from unittest import mock
+
+        from robot_soccer import gpu_heartbeat
+
+        with mock.patch.object(gpu_heartbeat, "GpuHeartbeat") as heartbeat:
+            self.assertIsNone(gpu_heartbeat.start_if_wanted(True, "cpu"))
+            self.assertIsNone(gpu_heartbeat.start_if_wanted(False, "cuda:0"))
+            heartbeat.assert_not_called()
+            started = gpu_heartbeat.start_if_wanted(True, "cuda:0")
+        heartbeat.assert_called_once_with("cuda:0")
+        heartbeat.return_value.start.assert_called_once_with()
+        self.assertIs(started, heartbeat.return_value.start.return_value)
+
+
 class FrozenActorTest(unittest.TestCase):
     def test_reproduces_the_single_robot_policy_mean_action(self) -> None:
         from pathlib import Path

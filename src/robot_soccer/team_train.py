@@ -383,10 +383,9 @@ def run(args: argparse.Namespace) -> int:
     if learner_rows % settings.num_mini_batches:
         raise ValueError("learner rows must divide into the mini-batches")
     output = prepare_output_directory(args.output_dir)
-    if args.gpu_heartbeat and str(args.device).startswith("cuda"):
-        from .gpu_heartbeat import GpuHeartbeat
+    from .gpu_heartbeat import start_if_wanted
 
-        GpuHeartbeat(args.device).start()
+    heartbeat = start_if_wanted(args.gpu_heartbeat, args.device)
 
     adr = TeamADR(
         num_envs=num_envs,
@@ -541,6 +540,7 @@ def run(args: argparse.Namespace) -> int:
             ),
             "learner_rows": learner_rows,
             "observation_dim": TEAM_OBSERVATION_DIM,
+            "gpu_heartbeat": heartbeat is not None,
         },
     )
     metrics_file = (output / "metrics.jsonl").open("a", encoding="utf-8", newline="\n")

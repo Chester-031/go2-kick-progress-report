@@ -43,7 +43,14 @@ ADR moves the ranges as in the single-robot ADR (``adr``; OpenAI arXiv
 pins one knob at one edge.  Once that edge has ``buffer_size`` probe
 results, a success rate at or above ``high_threshold`` moves it one step
 outward and one at or below ``low_threshold`` one step inward, with steps
-that grow away from the start (``ADRParameter.step_at``).  A probe whose
+that grow away from the start (``ADRParameter.step_at``).  Every edge has a
+revision that counts its moves, and a probe carries the revision of the
+edge it pinned (``probe_revision``): a result counts only while that edge
+is still where the probe was played.  Thousands of probes are in flight at
+once, so without it a cohort of 128 probes pinned at one value moved its
+edge twice, the second time on 64 results from a value the edge had
+already left (stale results are dropped and counted, ``stale_dropped``).
+A probe whose
 start does not fit on the field counts as a failure: in the 2026-11-07
 study the robot-ball range grew to its 8 m limit, where no start fits, and
 stayed there untested while the attacker came to score only from 0.45 m.  There is no
@@ -94,7 +101,8 @@ other start that does not fit takes a match start.
 Every start carries tags that come back in the finished-episode records:
 ``kind``, ``defense`` (a defense episode), ``advantaged_team`` (the
 attacking team: 0 red, 1 blue, -1 none),
-``probe_knob`` and ``probe_edge`` (-1 if not a probe), ``knob_values`` (the
+``probe_knob``, ``probe_edge`` and ``probe_revision`` (-1 if not a probe),
+``knob_values`` (the
 lead attacker's five single-robot values and the other robots' minimum
 distance to the ball; NaN for match starts) and ``opponent`` (which blue
 policy the episode started against: the best policy's generation in
@@ -434,6 +442,11 @@ class TeamADR:
         self._period_successes = torch.zeros(shape, dtype=torch.long)
         self._period_moves = torch.zeros(shape, dtype=torch.long)
         self._period_unplaced = torch.zeros(shape, dtype=torch.long)
+        # How many times each edge has moved (its revision; probes carry the
+        # one they pinned), and results dropped this period because their
+        # edge had moved since they started.
+        self._revision = torch.zeros(shape, dtype=torch.long)
+        self._period_stale = torch.zeros(shape, dtype=torch.long)
         # Self-play attack episodes and how many of them scored, per knob and
         # bin of its value (faded; ``scoring_band_high``).
         self._attempts = torch.zeros(len(PARAMETERS), SCORING_BINS, dtype=torch.float64)
@@ -447,11 +460,19 @@ class TeamADR:
     def set_range(self, name: str, low: float, high: float) -> None:
         """Set one range directly (tests and restarts), clamped to its limits."""
 
-        parameter = PARAMETERS[PARAMETER_INDEX[name]]
+        index = PARAMETER_INDEX[name]
+        parameter = PARAMETERS[index]
         low, high = max(parameter.minimum, float(low)), min(parameter.maximum, float(high))
         if low > high:
             raise ValueError("low must not exceed high")
-        self._ranges[PARAMETER_INDEX[name]] = torch.tensor([low, high], dtype=torch.float64)
+        new = torch.tensor([low, high], dtype=torch.float64)
+        # An edge set somewhere else is a new edge: results from probes of
+        # the old value are stale.
+        changed = new != self._ranges[index]
+        self._revision[index, changed] += 1
+        self._buffer_count[index, changed] = 0
+        self._buffer_successes[index, changed] = 0
+        self._ranges[index] = new
 
     @staticmethod
     def difficulty_ranges(difficulty: float) -> torch.Tensor:
@@ -596,6 +617,9 @@ class TeamADR:
         pinned = self._ranges[knob[probe_rows], edge[probe_rows]]
         low[probe_rows, knob[probe_rows]] = pinned
         high[probe_rows, knob[probe_rows]] = pinned
+        # Each probe remembers which position of its edge it tests.
+        revision = torch.full((count,), -1, dtype=torch.long)
+        revision[probe_rows] = self._revision[knob[probe_rows], edge[probe_rows]]
 
         # Every row draws _START_CANDIDATES whole starts at once (each with
         # its own values, the pinned one kept) and keeps the first that fits.
@@ -638,9 +662,13 @@ class TeamADR:
         symmetric_kind = kind == MATCH
         legal = fits | symmetric_kind
         stuck_probe = ~legal & (kind == PROBE)
-        for index, side in zip(knob[stuck_probe].tolist(), edge[stuck_probe].tolist()):
+        for index, side, pinned_revision in zip(
+            knob[stuck_probe].tolist(), edge[stuck_probe].tolist(), revision[stuck_probe].tolist()
+        ):
             self._period_unplaced[index, side] += 1
-            self._add_probe_result(index, side, success=False)
+            # Earlier failures of this batch may already have moved the edge.
+            if self._is_current(index, side, pinned_revision):
+                self._add_probe_result(index, side, success=False)
         # Unplaceable starts and matches take a symmetric random start.
         symmetric = ~legal | symmetric_kind
         kind[stuck_probe] = MATCH
@@ -654,6 +682,7 @@ class TeamADR:
             lead[rows] = -1
         knob[(kind != PROBE) & ~defense_probe] = -1
         edge[(kind != PROBE) & ~defense_probe] = -1
+        revision[(kind != PROBE) & ~defense_probe] = -1
         return TeamStart(
             robot_xy=robot.float(),
             robot_yaw=torch.atan2(torch.sin(yaw), torch.cos(yaw)).float(),
@@ -665,6 +694,7 @@ class TeamADR:
                 "lead_robot": lead,
                 "probe_knob": knob,
                 "probe_edge": edge,
+                "probe_revision": revision,
                 "knob_values": values.float(),
                 "opponent": opponent,
                 "eval_difficulty": difficulty.float(),
@@ -677,8 +707,11 @@ class TeamADR:
         scoring band (``scoring_band_high``); probe results go into their
         edge's buffer (success = red scored in a versus-best probe, the
         attack did not score in a self-play defense probe; probes against an
-        older best policy are ignored) and every edge whose buffer fills
-        moves.  Returns the number of edge moves."""
+        older best policy are ignored, and so are probes of an edge that has
+        moved since they started: ``probe_revision``, counted as
+        ``stale_dropped``) and every edge whose buffer fills moves.  Records
+        without ``probe_revision`` (from before revisions) count as current.
+        Returns the number of edge moves."""
 
         if not episodes:
             return 0
@@ -703,16 +736,33 @@ class TeamADR:
             (kind == SELFPLAY) & (episodes["probe_knob"] == DEFENSE)
         )
         success_column = torch.where(episodes["probe_knob"] == DEFENSE, ~attack_scored, episodes["red_goal"])
+        revision_column = episodes.get("probe_revision")
+        revisions = (
+            [None] * int(current.sum()) if revision_column is None else revision_column[current].tolist()
+        )
         moves = 0
-        for index, edge, success in zip(
+        for index, edge, success, pinned_revision in zip(
             episodes["probe_knob"][current].tolist(),
             episodes["probe_edge"][current].tolist(),
             success_column[current].tolist(),
+            revisions,
         ):
+            if not self._is_current(index, edge, pinned_revision):
+                continue
             self._period_results[index, edge] += 1
             self._period_successes[index, edge] += int(success)
             moves += int(self._add_probe_result(index, edge, bool(success)))
         return moves
+
+    def _is_current(self, index: int, edge: int, pinned_revision: int | None) -> bool:
+        """Whether a probe of ``edge`` of knob ``index`` that started at
+        ``pinned_revision`` still tests that edge (None: untagged, taken as
+        current); a stale one is counted in ``stale_dropped``."""
+
+        if pinned_revision is None or int(pinned_revision) == int(self._revision[index, edge]):
+            return True
+        self._period_stale[index, edge] += 1
+        return False
 
     def _add_probe_result(self, index: int, edge: int, success: bool) -> bool:
         """Put one probe result into its edge's buffer; once the buffer is
@@ -756,6 +806,8 @@ class TeamADR:
             low = max(parameter.minimum, low - step) if direction > 0 else min(high, low + step)
         moved = [low, high] != self._ranges[index].tolist()
         self._ranges[index] = torch.tensor([low, high], dtype=torch.float64)
+        if moved:
+            self._revision[index, edge] += 1
         return moved
 
     def new_opponent(self, generation: int) -> None:
@@ -784,9 +836,18 @@ class TeamADR:
                     "moves": int(self._period_moves[index, edge]),
                     "buffered": int(self._buffer_count[index, edge]),
                     "unplaced_probes": int(self._period_unplaced[index, edge]),
+                    # Results of probes started before the edge last moved.
+                    "stale_dropped": int(self._period_stale[index, edge]),
+                    "revision": int(self._revision[index, edge]),
                 }
             knobs[parameter.name] = knob
-        for tensor in (self._period_results, self._period_successes, self._period_moves, self._period_unplaced):
+        for tensor in (
+            self._period_results,
+            self._period_successes,
+            self._period_moves,
+            self._period_unplaced,
+            self._period_stale,
+        ):
             tensor.zero_()
         return {
             "design": self.design,
@@ -803,6 +864,7 @@ class TeamADR:
             "ranges": self._ranges.tolist(),
             "buffer_count": self._buffer_count.tolist(),
             "buffer_successes": self._buffer_successes.tolist(),
+            "revisions": self._revision.tolist(),
             "opponent_generation": self.opponent_generation,
             "eval_opponent": self.eval_opponent,
             "lead_stage": self.lead_stage,
@@ -819,6 +881,10 @@ class TeamADR:
         self._ranges = torch.tensor(state["ranges"], dtype=torch.float64)
         self._buffer_count = torch.tensor(state["buffer_count"], dtype=torch.long)
         self._buffer_successes = torch.tensor(state["buffer_successes"], dtype=torch.long)
+        # Checkpoints from before edge revisions start them at 0.
+        self._revision = torch.tensor(
+            state.get("revisions", [[0, 0] for _ in PARAMETERS]), dtype=torch.long
+        )
         self.opponent_generation = int(state["opponent_generation"])
         self.eval_opponent = int(state["eval_opponent"])
         self.lead_stage = int(state["lead_stage"])

@@ -509,6 +509,71 @@ class TeamADRTest(unittest.TestCase):
             adr(torch.arange(64))
         self.assertLess(adr.ranges()[robot_ball, UPPER].item(), PARAMETERS[robot_ball].maximum)
 
+    def test_a_cohort_pinned_at_one_value_moves_its_edge_once(self) -> None:
+        """The audit's case: 128 probes all started at the 0.45 m upper
+        robot-ball edge and all scored.  The first 64 move the edge; the
+        other 64 tested a value the edge has left, so they are dropped
+        instead of moving it a second time."""
+
+        robot_ball = PARAMETER_INDEX["robot_ball_distance_m"]
+        once = TeamADR(num_envs=128, num_versus_best_envs=128)
+        once._move(robot_ball, UPPER, 1)
+        adr = TeamADR(num_envs=128, num_versus_best_envs=128)
+        self.assertEqual(adr.buffer_size, 64)
+        cohort = probe_episodes("robot_ball_distance_m", UPPER, [True] * 128)
+        cohort["probe_revision"] = torch.zeros(128, dtype=torch.long)
+        self.assertEqual(adr.record(cohort), 1)
+        self.assertEqual(adr.ranges()[robot_ball, UPPER].item(), once.ranges()[robot_ball, UPPER].item())
+        edge = adr.take_period_metrics()["knobs"]["robot_ball_distance_m"]["high_edge"]
+        self.assertEqual((edge["probe_results"], edge["stale_dropped"], edge["moves"]), (64, 64, 1))
+        self.assertEqual(edge["revision"], 1)
+        # Probes started at the new position count.
+        fresh = probe_episodes("robot_ball_distance_m", UPPER, [True] * 64)
+        fresh["probe_revision"] = torch.ones(64, dtype=torch.long)
+        self.assertEqual(adr.record(fresh), 1)
+        # Records without revisions (written before them) count as current:
+        # the old behaviour, two moves.
+        legacy = TeamADR(num_envs=128, num_versus_best_envs=128)
+        self.assertEqual(legacy.record(probe_episodes("robot_ball_distance_m", UPPER, [True] * 128)), 2)
+
+    def test_probes_carry_the_revision_of_the_edge_they_pin(self) -> None:
+        adr = widened(TeamADR(num_envs=400, num_versus_best_envs=400, probe_share=1.0, buffer_size=10**6, seed=2))
+        robot_ball = PARAMETER_INDEX["robot_ball_distance_m"]
+        adr._move(robot_ball, UPPER, 1)
+        revisions = adr._revision.clone()
+        self.assertEqual(int(revisions[robot_ball, UPPER]), 2)  # set_range, then the move
+        start = adr(torch.arange(400))
+        kind, knob, edge = start.tags["kind"], start.tags["probe_knob"], start.tags["probe_edge"]
+        revision = start.tags["probe_revision"]
+        probe = kind == PROBE
+        self.assertGreater(int(probe.sum()), 200)
+        self.assertTrue(torch.equal(revision[probe], revisions[knob[probe], edge[probe]]))
+        self.assertTrue(bool((revision[~probe] == -1).all()))
+        # An edge that was set or moved since a probe started drops its result.
+        stale = {name: value[probe] for name, value in start.tags.items()}
+        stale.update(red_goal=torch.ones(int(probe.sum()), dtype=torch.bool),
+                     blue_goal=torch.zeros(int(probe.sum()), dtype=torch.bool))
+        adr.set_range("robot_ball_distance_m", 0.45, 3.0)
+        adr.record(stale)
+        edge_metrics = adr.take_period_metrics()["knobs"]["robot_ball_distance_m"]["high_edge"]
+        self.assertEqual(edge_metrics["stale_dropped"], int((probe & (knob == robot_ball) & (edge == UPPER)).sum()))
+        self.assertEqual(edge_metrics["probe_results"], 0)
+
+    def test_unplaceable_probes_of_an_edge_that_just_moved_are_dropped(self) -> None:
+        """Probes drawn in one batch pin the same value; once enough of them
+        failed to fit to move the edge, the rest no longer test it."""
+
+        adr = TeamADR(num_envs=400, num_versus_best_envs=400, buffer_size=4, seed=3, design="shared")
+        adr.lead_stage = len(adr.lead_stages)
+        robot_ball = PARAMETER_INDEX["robot_ball_distance_m"]
+        adr.set_range("robot_ball_distance_m", 0.45, PARAMETERS[robot_ball].maximum)
+        adr.set_range("ball_goal_distance_m", 0.15, 2.9)
+        adr(torch.arange(400))
+        edge = adr.take_period_metrics()["knobs"]["robot_ball_distance_m"]["high_edge"]
+        self.assertGreater(edge["unplaced_probes"], 8)
+        self.assertEqual(edge["moves"], -1)
+        self.assertEqual(edge["stale_dropped"], edge["unplaced_probes"] - 4)
+
     def test_the_hold_band_holds(self) -> None:
         adr = TeamADR(design="staged", num_envs=4, num_versus_best_envs=2, buffer_size=10)
         before = adr.ranges()
@@ -551,6 +616,7 @@ class TeamADRTest(unittest.TestCase):
         other.load_state_dict(adr.state_dict())
         self.assertTrue(other.lead_done)
         self.assertTrue(torch.equal(adr.ranges(), other.ranges()))
+        self.assertTrue(torch.equal(adr._revision, other._revision))
         self.assertTrue(torch.equal(adr(torch.arange(8)).robot_xy, other(torch.arange(8)).robot_xy))
 
 

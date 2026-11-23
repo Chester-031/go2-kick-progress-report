@@ -49,8 +49,9 @@ against the frozen single-robot checkpoint of the control in the evaluation
 slots, per fixed difficulty (0.25, 0.5, 1: the same starts for every design
 and trial) pooled over the last fifth of the run's iterations, then
 averaged over the difficulties.  How often robots touch teammates and opponents
-does not count toward it; each trial records both shares (``contact_shares``).
-With ``--max-contact-share`` a trial whose two shares add up to more than
+does not count toward it; each trial records both shares (``contact_shares``:
+robot-seconds in contact over robot-seconds played, pooled over the score
+window).  With ``--max-contact-share`` a trial whose two shares add up to more than
 the limit is infeasible (an Optuna constraint, ``record_contact``): the
 sampler steers away from it and the study's best trial is the best one
 within the limit, so the contact penalty's size is left to the tuner.  The
@@ -233,23 +234,61 @@ def score(records: list[dict[str, Any]], fraction: float = 0.2) -> float:
     return sum(scores) / len(scores) if scores else 0.0
 
 
-def contact_shares(records: list[dict[str, Any]], fraction: float = 0.2) -> dict[str, float]:
-    """Share of a robot's time touching a teammate and an opponent in
-    self-play, pooled by episodes over the last ``fraction`` of ``records``."""
+CONTACT_KINDS = ("teammate", "opponent")
 
+
+def _selfplay_window(records: list[dict[str, Any]], fraction: float) -> list[dict[str, Any]]:
     window = records[-max(1, int(round(fraction * len(records)))):]
-    parts = [part for part in (record.get("summary", {}).get("selfplay") for record in window) if part]
-    episodes = sum(part["episodes"] for part in parts)
+    return [part for part in (record.get("summary", {}).get("selfplay") for record in window) if part]
+
+
+def contact_shares(records: list[dict[str, Any]], fraction: float = 0.2) -> dict[str, float]:
+    """Share of the robots' self-play time touching a teammate and touching
+    an opponent over the last ``fraction`` of ``records``, pooled: contact
+    robot-seconds summed over the window divided by robot-seconds played
+    (``team_train.summarize``), so a long clinch weighs by its length.
+    Records from before the pooled sums (no ``robot_seconds``) fall back to
+    the old statistic, ``contact_shares_episode_mean``."""
+
+    parts = _selfplay_window(records, fraction)
+    if not parts or not all("robot_seconds" in part for part in parts):
+        return contact_shares_episode_mean(records, fraction)
+    seconds = sum(part["robot_seconds"] for part in parts)
     return {
-        name: sum(part["episodes"] * part[name] for part in parts) / episodes if episodes else 0.0
-        for name in ("teammate_contact_share", "opponent_contact_share")
+        f"{kind}_contact_share": (
+            sum(part[f"{kind}_contact_robot_seconds"] for part in parts) / seconds if seconds else 0.0
+        )
+        for kind in CONTACT_KINDS
+    }
+
+
+def contact_shares_episode_mean(records: list[dict[str, Any]], fraction: float = 0.2) -> dict[str, float]:
+    """The old statistic, kept as a diagnostic: the mean over self-play
+    robot-episodes of each one's contact share, weighting every episode
+    alike whatever its length (1 s without contact and 20 s with 0.4 s:
+    1.00%, where the robots touched 1.90% of their time).  Keys as
+    ``contact_shares``."""
+
+    parts = _selfplay_window(records, fraction)
+    episodes = sum(part["episodes"] for part in parts)
+
+    def episode_mean(part: dict[str, Any], kind: str) -> float:
+        # Records from before the pooled sums kept this under the plain name.
+        return part.get(f"{kind}_contact_share_episode_mean", part[f"{kind}_contact_share"])
+
+    return {
+        f"{kind}_contact_share": (
+            sum(part["episodes"] * episode_mean(part, kind) for part in parts) / episodes if episodes else 0.0
+        )
+        for kind in CONTACT_KINDS
     }
 
 
 def record_contact(trial: optuna.trial.Trial, records: list[dict[str, Any]], max_contact_share: float | None) -> None:
-    """Store the trial's self-play contact shares (``contact_shares``) as
-    user attributes and, given a limit, its Optuna constraint
-    ``contact_share``: teammate plus opponent share minus
+    """Store the trial's pooled self-play contact shares
+    (``contact_shares``) as user attributes, with the old per-episode means
+    beside them (``..._episode_mean``), and, given a limit, its Optuna
+    constraint ``contact_share``: pooled teammate plus opponent share minus
     ``max_contact_share`` (feasible at or below 0).  Call before ``tell``;
     unlike ``score``, this never changes the trial's value, only whether it
     can be the best."""
@@ -257,6 +296,8 @@ def record_contact(trial: optuna.trial.Trial, records: list[dict[str, Any]], max
     shares = contact_shares(records)
     for name, share in shares.items():
         trial.set_user_attr(name, share)
+    for name, share in contact_shares_episode_mean(records).items():
+        trial.set_user_attr(f"{name}_episode_mean", share)
     if max_contact_share is not None:
         trial.set_constraint("contact_share", sum(shares.values()) - max_contact_share)
 

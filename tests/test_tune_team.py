@@ -204,6 +204,41 @@ class RobotContactKnobTest(unittest.TestCase):
         records = [contact(i, 0.9, 0.9) for i in range(1, 81)] + [contact(i, 0.1, 0.2) for i in range(81, 101)]
         self.assertEqual(tune.contact_shares(records), {"teammate_contact_share": 0.1, "opponent_contact_share": 0.2})
 
+    def test_contact_shares_pool_robot_seconds_across_iterations(self) -> None:
+        """Iteration summaries carry contact and played robot-seconds, so the
+        window pools them: an iteration of 1 s episodes without contact and
+        one of 20 s episodes with 0.4 s of contact per robot touched for
+        1.90% of the robots' time, where averaging episodes says 1.00%."""
+
+        from tests.test_team_train import contact_episodes
+
+        short = team_train.summarize(contact_episodes([50] * 3, [0.0] * 3), 0.02)
+        long = team_train.summarize(contact_episodes([1000] * 3, [0.4] * 3), 0.02)
+        records = [{"iteration": 1, "summary": short}, {"iteration": 2, "summary": long}]
+        shares = tune.contact_shares(records, fraction=1.0)
+        self.assertAlmostEqual(shares["teammate_contact_share"], 0.4 / 21.0)
+        self.assertAlmostEqual(shares["opponent_contact_share"], 0.0)
+        old = tune.contact_shares_episode_mean(records, fraction=1.0)
+        self.assertAlmostEqual(old["teammate_contact_share"], 0.01)
+        # One iteration holding both episodes pools the same way.
+        both = [{"iteration": 1, "summary": team_train.summarize(contact_episodes([50, 1000], [0.0, 0.4]), 0.02)}]
+        self.assertAlmostEqual(tune.contact_shares(both)["teammate_contact_share"], 0.4 / 21.0)
+
+    def test_the_contact_limit_uses_pooled_robot_seconds(self) -> None:
+        from tests.test_team_train import contact_episodes
+
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        records = [{"iteration": 1, "summary": team_train.summarize(contact_episodes([50, 1000], [0.0, 0.4]), 0.02)}]
+        study = optuna.create_study(direction="maximize")
+        trial = study.ask()
+        # 1.90% pooled is over a 1.5% limit that the 1.00% episode mean met.
+        tune.record_contact(trial, records, 0.015)
+        study.tell(trial, 0.5)
+        finished = study.trials[0]
+        self.assertAlmostEqual(finished.constraints["contact_share"], 0.4 / 21.0 - 0.015)
+        self.assertAlmostEqual(finished.user_attrs["teammate_contact_share"], 0.4 / 21.0)
+        self.assertAlmostEqual(finished.user_attrs["teammate_contact_share_episode_mean"], 0.01)
+
 
 class ContactLimitTest(unittest.TestCase):
     """With a contact limit, a trial whose robots touch each other more than

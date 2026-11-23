@@ -50,10 +50,48 @@ class GaussianKLTest(unittest.TestCase):
 
 
 
+def contact_episodes(steps: list[int], teammate_seconds: list[float]) -> dict[str, torch.Tensor]:
+    """Self-play episodes of ``steps`` ticks (0.02 s) in which every robot
+    touched its teammate for ``teammate_seconds`` and nothing else
+    happened."""
+
+    from robot_soccer.team_adr import SELFPLAY
+
+    count = len(steps)
+    zeros = torch.zeros(count, 4)
+    return {
+        "kind": torch.full((count,), SELFPLAY),
+        "advantaged_team": torch.full((count,), -1),
+        "red_goal": torch.zeros(count, dtype=torch.bool),
+        "blue_goal": torch.zeros(count, dtype=torch.bool),
+        "boundary": torch.zeros(count, dtype=torch.bool),
+        "timeout": torch.ones(count, dtype=torch.bool),
+        "episode_steps": torch.tensor(steps),
+        "falls": torch.zeros(count, 4, dtype=torch.long),
+        "touched": torch.zeros(count, 4, dtype=torch.bool),
+        "shaping_return": zeros,
+        "travel_m": zeros,
+        "lead_robot": torch.full((count,), -1),
+        "defense": torch.zeros(count, dtype=torch.bool),
+        "probe_knob": torch.full((count,), -1),
+        "motion_cost": zeros,
+        "floor_seconds": zeros,
+        "floor_touchdowns": torch.zeros(count, 4, dtype=torch.long),
+        "teammate_contact_seconds": torch.tensor(teammate_seconds)[:, None].expand(count, 4).clone(),
+        "opponent_contact_seconds": zeros,
+        "robot_touches": torch.zeros(count, 4, dtype=torch.long),
+    }
+
+
+def summarize(episodes: dict[str, torch.Tensor], step_dt: float) -> dict:
+    from robot_soccer.team_train import summarize as team_summarize
+
+    return team_summarize(episodes, step_dt)
+
+
 class SummaryTest(unittest.TestCase):
     def test_reports_how_fast_the_slowest_robot_moves(self) -> None:
         from robot_soccer.team_adr import SELFPLAY
-        from robot_soccer.team_train import summarize
 
         episodes = {
             "kind": torch.tensor([SELFPLAY, SELFPLAY]),
@@ -91,9 +129,29 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(part["motion_cost_per_second"], 0.5)
         self.assertAlmostEqual(part["floor_share"], 0.25)
         self.assertAlmostEqual(part["floor_touchdowns_per_robot"], 0.5)
-        self.assertAlmostEqual(part["teammate_contact_share"], 0.25)
-        self.assertAlmostEqual(part["opponent_contact_share"], 0.5)
+        # Pooled over robot-seconds (4 x 1 s + 4 x 2 s): 2 s with a teammate
+        # and 8 s with an opponent; the old per-episode means were 0.25 and 0.5.
+        self.assertAlmostEqual(part["robot_seconds"], 12.0)
+        self.assertAlmostEqual(part["teammate_contact_robot_seconds"], 2.0)
+        self.assertAlmostEqual(part["opponent_contact_robot_seconds"], 8.0)
+        self.assertAlmostEqual(part["teammate_contact_share"], 2.0 / 12.0)
+        self.assertAlmostEqual(part["opponent_contact_share"], 8.0 / 12.0)
+        self.assertAlmostEqual(part["teammate_contact_share_episode_mean"], 0.25)
+        self.assertAlmostEqual(part["opponent_contact_share_episode_mean"], 0.5)
         self.assertAlmostEqual(part["robot_touches_per_robot"], 1.0)
+
+    def test_contact_share_pools_robot_seconds(self) -> None:
+        """The audit's example: a 1 s episode without contact and a 20 s
+        one with 0.4 s of contact per robot.  The robots touched for 1.90%
+        of their time; the mean of the two episodes' shares says 1.00%."""
+
+        part = summarize(contact_episodes([50, 1000], [0.0, 0.4]), step_dt=0.02)["selfplay"]
+        self.assertAlmostEqual(part["teammate_contact_share"], 0.4 / 21.0)
+        self.assertAlmostEqual(round(100 * part["teammate_contact_share"], 2), 1.90)
+        self.assertAlmostEqual(part["teammate_contact_share_episode_mean"], 0.01)
+        self.assertAlmostEqual(part["robot_seconds"], 4 * 21.0)
+        self.assertAlmostEqual(part["teammate_contact_robot_seconds"], 4 * 0.4)
+        self.assertAlmostEqual(part["opponent_contact_share"], 0.0)
 
     def test_splits_defense_episodes_and_speeds_by_role(self) -> None:
         from robot_soccer.team_adr import BLUE, DEFENSE, PROBE, RED, SELFPLAY

@@ -206,7 +206,7 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
 
     import torch
 
-    from .team_adr import DEFENSE, EVAL, KINDS, PROBE, RED, SELFPLAY
+    from .team_adr import DEFENSE, EVAL, KINDS, NUM_ROBOTS, PROBE, RED, SELFPLAY
 
     def speed_by_role(rows: torch.Tensor) -> dict[str, float]:
         """Mean base speed of the lead attacker, its teammate and the two
@@ -253,10 +253,21 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
         # floor, and how often per episode one touched down (both charged).
         part["floor_share"] = float((episodes["floor_seconds"][rows] / seconds).mean())
         part["floor_touchdowns_per_robot"] = float(episodes["floor_touchdowns"][rows].float().mean())
-        # Share of each robot's time touching its teammate and touching an
-        # opponent, and how often per episode it started touching anyone.
-        part["teammate_contact_share"] = float((episodes["teammate_contact_seconds"][rows] / seconds).mean())
-        part["opponent_contact_share"] = float((episodes["opponent_contact_seconds"][rows] / seconds).mean())
+        # Share of the robots' time touching a teammate and touching an
+        # opponent, pooled: robot-seconds in touch over robot-seconds played
+        # (a 1 s episode without contact and a 20 s one with 0.4 s per robot
+        # are 0.4 / 21 = 1.90%).  The sums are logged too, so that windows of
+        # several iterations pool the same way (``tune_team.contact_shares``).
+        # The ``*_episode_mean`` shares are the old statistic, the mean of
+        # each robot-episode's own share, which weighs a 1 s episode like a
+        # 20 s one (1.00% in that example).
+        robot_seconds = episodes["episode_steps"][rows].float().clamp(min=1.0) * step_dt * NUM_ROBOTS
+        part["robot_seconds"] = float(robot_seconds.sum())
+        for kind_of_robot in ("teammate", "opponent"):
+            contact = episodes[f"{kind_of_robot}_contact_seconds"][rows]
+            part[f"{kind_of_robot}_contact_robot_seconds"] = float(contact.sum())
+            part[f"{kind_of_robot}_contact_share"] = float(contact.sum()) / part["robot_seconds"]
+            part[f"{kind_of_robot}_contact_share_episode_mean"] = float((contact / seconds).mean())
         part["robot_touches_per_robot"] = float(episodes["robot_touches"][rows].float().mean())
         if index == SELFPLAY:
             # Attack episodes (an ADR start) and defense episodes (the same,

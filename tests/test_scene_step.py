@@ -33,7 +33,10 @@ class Recorder:
         log = self.calls.append
 
         def manager(name: str, **methods: Any) -> SimpleNamespace:
-            return SimpleNamespace(**{m: (lambda *a, m=m, r=r, **k: (log(f"{name}.{m}"), r)[1]) for m, r in methods.items()})
+            def call(method: str, result: Any) -> Any:
+                return lambda *a, **k: (log(f"{name}.{method}"), result)[1]
+
+            return SimpleNamespace(**{method: call(method, result) for method, result in methods.items()})
 
         self.action_manager = manager("action", process_action=None, apply_action=None)
         self.recorder_manager = manager("recorder", record_pre_step=None)
@@ -119,9 +122,8 @@ class SceneStepTest(unittest.TestCase):
 
         generator = Generator()
         stock, fast = self.run_both(compute_commands=False, observation_generator=generator, observation_offset=24)
-        self.assertEqual(
-            fast.calls, [c for c in stock.calls if c not in {"termination.compute", "reward.compute", "command.compute", "observation.compute"}]
-        )
+        skipped = {"termination.compute", "reward.compute", "command.compute", "observation.compute"}
+        self.assertEqual(fast.calls, [c for c in stock.calls if c not in skipped])
         self.assertEqual(generator.offset, 100 + 2 * 24)
 
     def test_observation_skip_needs_stateless_terms_on_cuda(self) -> None:

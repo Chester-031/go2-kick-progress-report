@@ -143,7 +143,9 @@ def _inert_command(term: Any, longest_episode_s: float) -> bool:
     ranges = cfg.ranges
     return (
         not cfg.heading_command
-        and all(tuple(float(v) for v in r) == (0.0, 0.0) for r in (ranges.lin_vel_x, ranges.lin_vel_y, ranges.ang_vel_z))
+        and all(
+            tuple(float(v) for v in r) == (0.0, 0.0) for r in (ranges.lin_vel_x, ranges.lin_vel_y, ranges.ang_vel_z)
+        )
         and float(cfg.resampling_time_range[0]) > longest_episode_s
         and bool((term.vel_command_b == 0.0).all())
     )

@@ -212,7 +212,10 @@ class TeamSoccerEnv:
             for reads, row in zip(direct, self.robot_contacts)
         ]
         self._sensors_to_reset = [*self.link_contacts] + [
-            sensor for reads, row in zip(direct, self.robot_contacts) for read, sensor in zip(reads, row) if read is None
+            sensor
+            for reads, row in zip(direct, self.robot_contacts)
+            for read, sensor in zip(reads, row)
+            if read is None
         ]
         self.detached_sensors = detach_sensors(
             scene.scene,
@@ -221,7 +224,15 @@ class TeamSoccerEnv:
         # The per-link sensors refresh every physics substep; where they are
         # Isaac Lab contact sensors, without a host sync each time
         # (``fast_step.sync_free_contact_refresh``).
-        self.sync_free_link_sensors = sum(sync_free_contact_refresh(sensor) for sensor in self.link_contacts)
+        masked = [sync_free_contact_refresh(sensor) for sensor in self.link_contacts]
+        self.sync_free_link_sensors = sum(masked)
+        # Right after a physics step every link sensor has just refreshed (it
+        # keeps a history, so it refreshes every substep) and nothing is due:
+        # its buffers are what ``data`` would return, without the refresh.
+        self._link_data_after_physics = [
+            (lambda sensor=sensor: sensor._data) if fresh else (lambda sensor=sensor: sensor.data)
+            for sensor, fresh in zip(self.link_contacts, masked)
+        ]
         for robot in self.robots:
             if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
                 raise RuntimeError(f"robot bodies changed: {robot.body_names}")
@@ -368,7 +379,19 @@ class TeamSoccerEnv:
         )
 
     # ------------------------------------------------------------------ reset
-    def _reset_idx(self, env_ids: torch.Tensor) -> None:
+    def _draw_starts(self, ids: torch.Tensor) -> concurrent.futures.Future | None:
+        """Start drawing the next starts of environments ``ids`` on the
+        sampler's worker; None when the sampler runs inline (``_reset_idx``
+        then calls it)."""
+
+        if self._sampler_pool is None or ids.numel() == 0:
+            return None
+        return self._sampler_pool.submit(self.reset_sampler, ids.cpu())
+
+    def _reset_idx(self, env_ids: torch.Tensor, pending: concurrent.futures.Future | None = None) -> None:
+        """New episodes in environments ``env_ids``.  ``pending``: their
+        starts, already being drawn (``_draw_starts``)."""
+
         ids = env_ids.to(self.device, torch.long)
         count = int(ids.numel())
         if count == 0:
@@ -378,7 +401,8 @@ class TeamSoccerEnv:
         # of the reset: Isaac Lab's reset, then this environment's counters
         # and sensors, none of which it reads or writes.  The PhysX writes
         # below keep their order.
-        pending = None if self._sampler_pool is None else self._sampler_pool.submit(self.reset_sampler, ids.cpu())
+        if pending is None:
+            pending = self._draw_starts(ids)
         try:
             with timing.section("env.reset.scene"):
                 self.scene._reset_idx(ids)
@@ -522,7 +546,7 @@ class TeamSoccerEnv:
         ball_xy = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
         self.touched |= self._near_ball()
         self.travel += torch.linalg.vector_norm(after_robot["xy"] - before_robot["xy"], dim=-1)
-        link_forces = self.link_contact_forces()
+        link_forces = self._link_forces([read() for read in self._link_data_after_physics])
         down = torch.linalg.vector_norm(link_forces[:, :, self.base_link], dim=-1) > BASE_FALL_FORCE_THRESHOLD_N
         self.falls += (down & ~self.down).long()
         self.down = down
@@ -539,82 +563,90 @@ class TeamSoccerEnv:
         blue_goal = (red_x <= -GOAL_CENTER_X_M) & in_mouth & ~boundary
         timeout = (self.episode_length >= self.max_episode_length) & ~(red_goal | blue_goal | boundary)
         done = red_goal | blue_goal | boundary | timeout
-
-        terminal = done[:, None].expand(n, NUM_ROBOTS).reshape(-1)
-        shaping, _ = self.shaping(before, self._shaping_state(after_robot, ball_xy, goal_xy), terminal)
-        shaping = shaping.reshape(n, NUM_ROBOTS)
-        red_score = red_goal.float() - blue_goal.float()
-        goal_reward = torch.where(self.is_red[None, :], red_score[:, None], -red_score[:, None])
-        on_floor = self._on_floor(after_robot["up"])
-        touchdown = on_floor & ~self.on_floor
-        self.on_floor = on_floor
-        self.floor_touchdowns += touchdown.long()
-        self.floor_seconds += self.step_dt * on_floor.float()
-        floor_charge = (
-            self.floor_contact_penalty * touchdown.float()
-            + self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()
-        )
-        touching_teammate, touching_opponent = self._touching()
-        touching = touching_teammate | touching_opponent
-        touch = touching & ~self.touching
-        self.touching = touching
-        self.robot_touches += touch.long()
-        self.teammate_contact_seconds += self.step_dt * touching_teammate.float()
-        self.opponent_contact_seconds += self.step_dt * touching_opponent.float()
-        rate = self.robot_contact_penalty_per_second * torch.exp2(
-            self.contact_time / self.robot_contact_doubling_seconds
-        )
-        contact_charge = self.step_dt * touching.float() * rate.clamp(max=ROBOT_CONTACT_MAX_PENALTY_PER_SECOND)
-        self.contact_time = (self.contact_time + torch.where(touching, self.step_dt, -self.step_dt)).clamp(min=0.0)
-        reward = goal_reward + shaping - floor_charge - contact_charge
-        if not bool(torch.isfinite(reward).all()):
-            raise RuntimeError("non-finite reward")
-        self.shaping_return += shaping
-        self.motion_cost += self._motion_cost()
-        # This tick's parts, discounted to the episode's start (tick t of the
-        # episode by gamma^(t-1)).
-        discount = (self.ledger_gamma ** (self.episode_length - 1).float())[:, None]
-        for name, part in (
-            ("goal", goal_reward),
-            ("shaping", shaping),
-            ("touchdown_charge", self.floor_contact_penalty * touchdown.float()),
-            ("floor_charge", self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()),
-            ("contact_charge", contact_charge),
-        ):
-            self.ledger[name] += discount * part
-
+        # Which environments finished is known here: the start sampler draws
+        # their next starts on its worker (``_draw_starts``) while the rest of
+        # the tick is computed, until ``_reset_idx`` writes them.
         done_ids = torch.nonzero(done).flatten()
-        _post.__exit__(None, None, None)
-        episodes: dict[str, torch.Tensor] = {}
-        if done_ids.numel():
-            outcome = torch.full_like(done, OUTCOMES.index("timeout"), dtype=torch.long)
-            outcome = torch.where(boundary, OUTCOMES.index("boundary"), outcome)
-            outcome = torch.where(blue_goal, OUTCOMES.index("blue_goal"), outcome)
-            outcome = torch.where(red_goal, OUTCOMES.index("red_goal"), outcome)
-            columns = {
-                "outcome": outcome,
-                "red_goal": red_goal,
-                "blue_goal": blue_goal,
-                "boundary": boundary,
-                "timeout": timeout,
-                "episode_steps": self.episode_length,
-                "touched": self.touched,
-                "falls": self.falls,
-                "shaping_return": self.shaping_return,
-                "motion_cost": self.motion_cost,
-                "floor_touchdowns": self.floor_touchdowns,
-                "floor_seconds": self.floor_seconds,
-                "robot_touches": self.robot_touches,
-                "teammate_contact_seconds": self.teammate_contact_seconds,
-                "opponent_contact_seconds": self.opponent_contact_seconds,
-                "travel_m": self.travel,
-                **{f"ledger_{name}": value for name, value in self.ledger.items()},
-                **self.reset_tags,
-            }
-            with timing.section("env.episodes_cpu"):
-                episodes = rows_to_cpu(columns, done_ids)
-            with timing.section("env.reset"):
-                self._reset_idx(done_ids)
+        pending = self._draw_starts(done_ids)
+        try:
+            terminal = done[:, None].expand(n, NUM_ROBOTS).reshape(-1)
+            shaping, _ = self.shaping(before, self._shaping_state(after_robot, ball_xy, goal_xy), terminal)
+            shaping = shaping.reshape(n, NUM_ROBOTS)
+            red_score = red_goal.float() - blue_goal.float()
+            goal_reward = torch.where(self.is_red[None, :], red_score[:, None], -red_score[:, None])
+            on_floor = self._on_floor(after_robot["up"])
+            touchdown = on_floor & ~self.on_floor
+            self.on_floor = on_floor
+            self.floor_touchdowns += touchdown.long()
+            self.floor_seconds += self.step_dt * on_floor.float()
+            floor_charge = (
+                self.floor_contact_penalty * touchdown.float()
+                + self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()
+            )
+            touching_teammate, touching_opponent = self._touching()
+            touching = touching_teammate | touching_opponent
+            touch = touching & ~self.touching
+            self.touching = touching
+            self.robot_touches += touch.long()
+            self.teammate_contact_seconds += self.step_dt * touching_teammate.float()
+            self.opponent_contact_seconds += self.step_dt * touching_opponent.float()
+            rate = self.robot_contact_penalty_per_second * torch.exp2(
+                self.contact_time / self.robot_contact_doubling_seconds
+            )
+            contact_charge = self.step_dt * touching.float() * rate.clamp(max=ROBOT_CONTACT_MAX_PENALTY_PER_SECOND)
+            self.contact_time = (self.contact_time + torch.where(touching, self.step_dt, -self.step_dt)).clamp(min=0.0)
+            reward = goal_reward + shaping - floor_charge - contact_charge
+            if not bool(torch.isfinite(reward).all()):
+                raise RuntimeError("non-finite reward")
+            self.shaping_return += shaping
+            self.motion_cost += self._motion_cost()
+            # This tick's parts, discounted to the episode's start (tick t of the
+            # episode by gamma^(t-1)).
+            discount = (self.ledger_gamma ** (self.episode_length - 1).float())[:, None]
+            for name, part in (
+                ("goal", goal_reward),
+                ("shaping", shaping),
+                ("touchdown_charge", self.floor_contact_penalty * touchdown.float()),
+                ("floor_charge", self.floor_contact_penalty_per_second * self.step_dt * on_floor.float()),
+                ("contact_charge", contact_charge),
+            ):
+                self.ledger[name] += discount * part
+
+            _post.__exit__(None, None, None)
+            episodes: dict[str, torch.Tensor] = {}
+            if done_ids.numel():
+                outcome = torch.full_like(done, OUTCOMES.index("timeout"), dtype=torch.long)
+                outcome = torch.where(boundary, OUTCOMES.index("boundary"), outcome)
+                outcome = torch.where(blue_goal, OUTCOMES.index("blue_goal"), outcome)
+                outcome = torch.where(red_goal, OUTCOMES.index("red_goal"), outcome)
+                columns = {
+                    "outcome": outcome,
+                    "red_goal": red_goal,
+                    "blue_goal": blue_goal,
+                    "boundary": boundary,
+                    "timeout": timeout,
+                    "episode_steps": self.episode_length,
+                    "touched": self.touched,
+                    "falls": self.falls,
+                    "shaping_return": self.shaping_return,
+                    "motion_cost": self.motion_cost,
+                    "floor_touchdowns": self.floor_touchdowns,
+                    "floor_seconds": self.floor_seconds,
+                    "robot_touches": self.robot_touches,
+                    "teammate_contact_seconds": self.teammate_contact_seconds,
+                    "opponent_contact_seconds": self.opponent_contact_seconds,
+                    "travel_m": self.travel,
+                    **{f"ledger_{name}": value for name, value in self.ledger.items()},
+                    **self.reset_tags,
+                }
+                with timing.section("env.episodes_cpu"):
+                    episodes = rows_to_cpu(columns, done_ids)
+                with timing.section("env.reset"):
+                    self._reset_idx(done_ids, pending)
+        except BaseException:
+            if pending is not None:
+                concurrent.futures.wait([pending])
+            raise
         with timing.section("env.observe"):
             self.observation = self._observe()
         return self.observation, reward, done, {"episodes": episodes}
@@ -675,9 +707,14 @@ class TeamSoccerEnv:
         signal.  Zero right after a reset.  Public for recordings
         (``scripts/record_team.py``)."""
 
+        return self._link_forces([sensor.data for sensor in self.link_contacts])
+
+    def _link_forces(self, sensor_data: list[Any]) -> torch.Tensor:
+        """``link_contact_forces`` from each link sensor's data."""
+
         forces = []
-        for sensor, columns in zip(self.link_contacts, self.contact_columns):
-            history = sensor.data.net_forces_w_history[:, :, columns]
+        for data, columns in zip(sensor_data, self.contact_columns):
+            history = data.net_forces_w_history[:, :, columns]
             strongest = torch.linalg.vector_norm(history, dim=-1).argmax(dim=1)
             forces.append(torch.gather(history, 1, strongest[:, None, :, None].expand(-1, 1, -1, 3))[:, 0])
         return torch.stack(forces, dim=1)

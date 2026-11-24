@@ -74,7 +74,10 @@ def twins(**options: Any) -> tuple[list[FakeTeamScene], list[Any]]:
         tumble = torch.Generator().manual_seed(12)
 
         def step(
-            actions: torch.Tensor, scene: FakeTeamScene = scene, physics: Any = physics, tumble: torch.Generator = tumble
+            actions: torch.Tensor,
+            scene: FakeTeamScene = scene,
+            physics: Any = physics,
+            tumble: torch.Generator = tumble,
         ) -> None:
             manager = scene.action_manager
             manager.prev_action[:] = manager.action
@@ -195,7 +198,9 @@ class FastStepEquivalenceTest(unittest.TestCase):
             for old, new in zip(results[0][:3], results[1][:3]):
                 self.assertTrue(same_bits(old, new), f"step output differs at tick {tick}")
             old_episodes, new_episodes = (result[3]["episodes"] for result in results)
-            self.assert_same_records([old_episodes] if old_episodes else [], [new_episodes] if new_episodes else [], f"tick {tick}")
+            self.assert_same_records(
+                [old_episodes] if old_episodes else [], [new_episodes] if new_episodes else [], f"tick {tick}"
+            )
             finished += int(results[0][2].sum())
             self.assert_same_state(envs, f"at tick {tick}", scenes)
             for record in [results[0][3]["episodes"]] if results[0][3]["episodes"] else []:

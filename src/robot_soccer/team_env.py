@@ -54,7 +54,9 @@ ids being reset; its tags come back in the finished-episode records
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
+import os
 from typing import Any, Callable
 
 import torch
@@ -62,7 +64,7 @@ import torch
 from . import timing
 from .config import POLICY_OBSERVATION_DIM, FieldGeometry
 from .contact import ROBOT_BODY_NAMES
-from .fast_step import SceneStep, detach_sensors, force_matrix_reader
+from .fast_step import SceneStep, detach_sensors, force_matrix_reader, sync_free_contact_refresh
 from .observations import build_entity_observation, world_to_body, yaw_from_quaternion_wxyz
 from .shaping import PotentialShaping, ShapingState
 from .task_limits import (
@@ -73,7 +75,7 @@ from .task_limits import (
     ROBOT_ARENA_HALF_WIDTH_M,
     TERMINAL_GOAL_HALF_WIDTH_M,
 )
-from .team_adr import NUM_ROBOTS, ROBOT_TEAM, TeamStart
+from .team_adr import NUM_ROBOTS, ROBOT_TEAM, TeamADR, TeamStart
 
 # Ticks per second of ``TeamSoccerEnv.step`` in the training scene (stock Go2:
 # 200 Hz physics, decimation 4).
@@ -216,6 +218,10 @@ class TeamSoccerEnv:
             scene.scene,
             [sensor for reads, row in zip(direct, self.robot_contacts) for read, sensor in zip(reads, row) if read],
         )
+        # The per-link sensors refresh every physics substep; where they are
+        # Isaac Lab contact sensors, without a host sync each time
+        # (``fast_step.sync_free_contact_refresh``).
+        self.sync_free_link_sensors = sum(sync_free_contact_refresh(sensor) for sensor in self.link_contacts)
         for robot in self.robots:
             if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
                 raise RuntimeError(f"robot bodies changed: {robot.body_names}")
@@ -264,10 +270,20 @@ class TeamSoccerEnv:
                     )
                 )
                 + f"; robot-robot contacts read from PhysX: {sum(read is not None for row in direct for read in row)}"
-                + f", sensors out of the scene loops: {self.detached_sensors}",
+                + f", sensors out of the scene loops: {self.detached_sensors}"
+                + f"; link sensors refreshed without host syncs: {self.sync_free_link_sensors}",
                 flush=True,
             )
         self.reset_sampler = reset_sampler
+        # TeamADR draws starts on the host from its own generator and state,
+        # so it runs on a worker thread during the GPU side of each reset
+        # (``_reset_idx``); other samplers run inline, as they are, and so
+        # does TeamADR with ROBOT_SOCCER_SAMPLER_THREAD=0 (same results).
+        self._sampler_pool = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="team-start-sampler")
+            if isinstance(reset_sampler, TeamADR) and os.environ.get("ROBOT_SOCCER_SAMPLER_THREAD", "1") != "0"
+            else None
+        )
         self.shaping = shaping
         self.geometry = geometry
         self.origins = scene.scene.env_origins
@@ -357,10 +373,22 @@ class TeamSoccerEnv:
         count = int(ids.numel())
         if count == 0:
             return
-        with timing.section("env.reset.scene"):
-            self.scene._reset_idx(ids)
+        # A TeamADR sampler works on the host (its own generator, its own
+        # state) on a worker thread while this thread launches the GPU side
+        # of the reset: Isaac Lab's reset, then this environment's counters
+        # and sensors, none of which it reads or writes.  The PhysX writes
+        # below keep their order.
+        pending = None if self._sampler_pool is None else self._sampler_pool.submit(self.reset_sampler, ids.cpu())
+        try:
+            with timing.section("env.reset.scene"):
+                self.scene._reset_idx(ids)
+            self._clear_episodes(ids)
+        except BaseException:
+            if pending is not None:
+                concurrent.futures.wait([pending])
+            raise
         with timing.section("env.reset.sampler"):
-            start = self.reset_sampler(ids)
+            start = self.reset_sampler(ids) if pending is None else pending.result()
         origins = self.origins[ids]
         robot_xy = start.robot_xy.to(self.device)
         robot_yaw = start.robot_yaw.to(self.device)
@@ -386,6 +414,12 @@ class TeamSoccerEnv:
                     (self.num_envs, *value.shape[1:]), dtype=value.dtype, device=self.device
                 )
             self.reset_tags[name][ids] = value.to(self.device)
+
+    def _clear_episodes(self, ids: torch.Tensor) -> None:
+        """Zero the per-episode counters of environments ``ids`` and reset
+        their sensors (before the new start is written: nothing reads the
+        sensors in between)."""
+
         self.episode_length[ids] = 0
         self.touched[ids] = False
         self.down[ids] = False
@@ -403,9 +437,10 @@ class TeamSoccerEnv:
         self.travel[ids] = 0.0
         for value in self.ledger.values():
             value[ids] = 0.0
-        # Sensor resets last: reading sensor data after them would restore
-        # the previous episode's terminal contacts.  Robot-robot sensors read
-        # straight from PhysX have no buffers to reset.
+        # Sensors reset after Isaac Lab's reset: reading sensor data after it
+        # would restore the previous episode's terminal contacts.
+        # Robot-robot sensors read straight from PhysX have no buffers to
+        # reset.
         for sensor in self._sensors_to_reset:
             sensor.reset(ids)
 
@@ -723,4 +758,6 @@ class TeamSoccerEnv:
         )
 
     def close(self) -> None:
+        if self._sampler_pool is not None:
+            self._sampler_pool.shutdown()
         self.scene.close()

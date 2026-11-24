@@ -13,7 +13,7 @@ from typing import Any
 
 import torch
 
-from robot_soccer.fast_step import SceneStep, observation_rng_skip
+from robot_soccer.fast_step import SceneStep, masked_contact_refresh, observation_rng_skip
 
 DECIMATION = 4
 
@@ -146,6 +146,69 @@ class SceneStepTest(unittest.TestCase):
         self.assertIn("keeps state", observation_rng_skip(manager(func=object()), torch.device("cpu"))[2])
         stateful = SimpleNamespace(func=object())
         self.assertIn("noise model", observation_rng_skip(manager(noise=stateful), torch.device("cpu"))[2])
+
+
+def isaac_refresh(sensor: Any) -> None:
+    """``SensorBase._update_outdated_buffers`` and the net-force part of
+    ``ContactSensor._update_buffers_impl``, Isaac Lab extension 0.34.9."""
+
+    outdated_env_ids = sensor._is_outdated.nonzero().squeeze(-1)
+    if len(outdated_env_ids) > 0:
+        env_ids = outdated_env_ids
+        if len(env_ids) == sensor._num_envs:
+            env_ids = slice(None)
+        net_forces_w = sensor.contact_physx_view.get_net_contact_forces(dt=sensor._sim_physics_dt)
+        sensor._data.net_forces_w[env_ids, :, :] = net_forces_w.view(-1, sensor._num_bodies, 3)[env_ids]
+        if sensor.cfg.history_length > 0:
+            sensor._data.net_forces_w_history[env_ids, 1:] = sensor._data.net_forces_w_history[env_ids, :-1].clone()
+            sensor._data.net_forces_w_history[env_ids, 0] = sensor._data.net_forces_w[env_ids]
+        sensor._timestamp_last_update[outdated_env_ids] = sensor._timestamp[outdated_env_ids]
+        sensor._is_outdated[outdated_env_ids] = False
+
+
+class MaskedContactRefreshTest(unittest.TestCase):
+    def test_same_buffers_as_isaac_lab_for_any_set_of_due_environments(self) -> None:
+        num_envs, bodies, history = 9, 5, 4
+        physics = {"forces": torch.zeros(num_envs * bodies, 3)}
+
+        def sensor() -> SimpleNamespace:
+            return SimpleNamespace(
+                _num_envs=num_envs,
+                _num_bodies=bodies,
+                num_bodies=bodies,
+                _sim_physics_dt=0.005,
+                cfg=SimpleNamespace(history_length=history),
+                contact_physx_view=SimpleNamespace(get_net_contact_forces=lambda dt: physics["forces"].clone()),
+                _data=SimpleNamespace(
+                    net_forces_w=torch.zeros(num_envs, bodies, 3),
+                    net_forces_w_history=torch.zeros(num_envs, history, bodies, 3),
+                ),
+                _timestamp=torch.zeros(num_envs),
+                _timestamp_last_update=torch.zeros(num_envs),
+                _is_outdated=torch.ones(num_envs, dtype=torch.bool),
+            )
+
+        draw = torch.Generator().manual_seed(3)
+        isaac, masked = sensor(), sensor()
+        for call in range(60):
+            physics["forces"] = torch.randn(num_envs * bodies, 3, generator=draw)
+            # Every environment due, none, or some.
+            if call % 3 == 0:
+                due = torch.ones(num_envs, dtype=torch.bool)
+            elif call % 3 == 1:
+                due = torch.zeros(num_envs, dtype=torch.bool)
+            else:
+                due = torch.rand(num_envs, generator=draw) < 0.5
+            stamp = torch.rand(num_envs, generator=draw)
+            for one in (isaac, masked):
+                one._is_outdated.copy_(due)
+                one._timestamp.copy_(stamp)
+            isaac_refresh(isaac)
+            masked_contact_refresh(masked)
+            for name in ("net_forces_w", "net_forces_w_history"):
+                self.assertTrue(torch.equal(getattr(isaac._data, name), getattr(masked._data, name)), (call, name))
+            self.assertTrue(torch.equal(isaac._timestamp_last_update, masked._timestamp_last_update), call)
+            self.assertTrue(torch.equal(isaac._is_outdated, masked._is_outdated), call)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,12 @@ task reads; anywhere else the stock code runs.
   sensors per environment: a timestamp update every physics substep, a host
   sync and a net-force read per sensor per tick, and resetting their
   buffers at every episode end (``detach_sensors``).
+
+- ``sync_free_contact_refresh``: the per-link contact sensors (net force
+  with a history over the physics substeps) refresh every substep.  Isaac
+  Lab lists the environments due with ``nonzero`` (a host sync), then copies
+  into those rows; ``masked_contact_refresh`` does the same over every row
+  with masks, value for value, without the sync.
 """
 
 from __future__ import annotations
@@ -67,6 +73,44 @@ def force_matrix_reader(sensor: Any) -> Callable[[], torch.Tensor] | None:
         return view.get_contact_force_matrix(dt=dt).view(-1, bodies, filters, 3)
 
     return read
+
+
+def masked_contact_refresh(sensor: Any) -> None:
+    """Isaac Lab's ``SensorBase._update_outdated_buffers`` followed by
+    ``ContactSensor._update_buffers_impl`` (extension 0.34.9) for a contact
+    sensor with a net-force history and no filters, pose or air time: every
+    environment that is due (``_is_outdated``) gets the net forces PhysX
+    reports now, pushed onto its history, and its update time; the others
+    keep theirs.  Masks instead of the list of due rows, so no host sync."""
+
+    due = sensor._is_outdated
+    data = sensor._data
+    net = sensor.contact_physx_view.get_net_contact_forces(dt=sensor._sim_physics_dt)
+    net = net.view(-1, sensor.num_bodies, 3)
+    data.net_forces_w.copy_(torch.where(due[:, None, None], net, data.net_forces_w))
+    history = data.net_forces_w_history
+    pushed = torch.cat((data.net_forces_w[:, None], history[:, :-1]), dim=1)
+    history.copy_(torch.where(due[:, None, None, None], pushed, history))
+    sensor._timestamp_last_update.copy_(torch.where(due, sensor._timestamp, sensor._timestamp_last_update))
+    due.fill_(False)
+
+
+def sync_free_contact_refresh(sensor: Any) -> bool:
+    """Make an Isaac Lab ``ContactSensor`` with a net-force history (and no
+    filters, pose or air time) refresh with ``masked_contact_refresh``;
+    whether it did (anything else keeps its own refresh)."""
+
+    try:
+        from isaaclab.sensors import ContactSensor
+    except ImportError:
+        return False
+    if not isinstance(ContactSensor, type) or type(sensor) is not ContactSensor:
+        return False
+    cfg = sensor.cfg
+    if cfg.history_length <= 0 or cfg.filter_prim_paths_expr or cfg.track_pose or cfg.track_air_time:
+        return False
+    sensor._update_outdated_buffers = lambda: masked_contact_refresh(sensor)
+    return True
 
 
 def detach_sensors(scene: Any, sensors: Iterable[Any]) -> int:

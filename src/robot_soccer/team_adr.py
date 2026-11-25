@@ -98,7 +98,14 @@ Starts that do not fit (robots off the field, closer than
 pinned value.  A probe still unplaceable after that counts as a failure at
 its edge (attack probes in versus-best slots and defense probes in
 self-play alike) and becomes a match; any other start that does not fit
-takes a match start.
+takes a match start.  With ``placement_retries`` (0 by default) a
+self-play, probe or defense start that does not fit among its
+``_START_CANDIDATES`` draws gets up to that many more rounds of as many
+draws first, the pinned value kept.  Far robot-ball values fit only with
+the ball near a corner of the attacked half: on 2026-11-25 the robot-ball
+edge stalled at 5.5-6.5 m of 8 m with about two thirds of its probes
+unplaced after 32 draws (counted as failures) while 87-94% of the placed
+ones scored, so the edge measured the sampler, not the attacker.
 
 Every start carries tags that come back in the finished-episode records:
 ``kind``, ``defense`` (a defense episode), ``advantaged_team`` (the
@@ -215,6 +222,25 @@ class TeamStart:
 
 def _uniform(shape: tuple[int, ...], low: Any, high: Any, generator: torch.Generator) -> torch.Tensor:
     return low + (high - low) * torch.rand(shape, generator=generator, dtype=torch.float64)
+
+
+# The lead stages as team_train's --lead-stages takes them: knob:upper-edge
+# pairs, comma separated, in order.
+DEFAULT_LEAD_STAGES = "robot_ball_distance_m:4,ball_goal_distance_m:4"
+
+
+def parse_lead_stages(text: str) -> tuple[tuple[str, float], ...]:
+    """``knob:until,knob:until`` -> ((knob, until), ...); empty: no stages."""
+
+    stages = []
+    for part in (piece.strip() for piece in text.split(",")):
+        if not part:
+            continue
+        name, _, until = part.partition(":")
+        if name not in PARAMETER_INDEX or not until:
+            raise ValueError(f"bad lead stage {part!r}: want knob:upper-edge")
+        stages.append((name, float(until)))
+    return tuple(stages)
 
 
 def start_is_legal(robot_xy: torch.Tensor, ball_xy: torch.Tensor) -> torch.Tensor:
@@ -394,6 +420,7 @@ class TeamADR:
         eval_difficulties: Sequence[float] = (0.25, 0.5, 1.0),
         design: str = "shared",
         defense_share: float = 0.0,
+        placement_retries: int = 0,
     ) -> None:
         if min(num_versus_best_envs, num_eval_envs) < 0 or num_versus_best_envs + num_eval_envs > num_envs:
             raise ValueError("versus-best and evaluation slots must fit in num_envs")
@@ -407,6 +434,9 @@ class TeamADR:
             raise ValueError(f"design must be one of {tuple(DESIGNS)}")
         if not 0.0 <= defense_share <= 1.0:
             raise ValueError("defense_share must be in [0, 1]")
+        if placement_retries < 0:
+            raise ValueError("placement_retries must not be negative")
+        self.placement_retries = int(placement_retries)
         if defense_share > 0.0 and design == "ball":
             raise ValueError("defense episodes need a lead attacker: not with the ball design")
         self.defense_share = float(defense_share)
@@ -656,6 +686,32 @@ class TeamADR:
             values[rows] = drawn[copied][pick]
             robot[rows], yaw[rows], ball[rows], red_side[rows] = (part[pick] for part in placed[:4])
             fits[rows] = row_fits.any(dim=1)
+        # More rounds of draws for ADR starts that did not fit (only when
+        # asked, so runs without retries keep their random sequence).
+        retry = ~fits & ((kind == SELFPLAY) | (kind == PROBE))
+        for _ in range(self.placement_retries):
+            rows = torch.nonzero(retry).flatten()
+            if rows.numel() == 0:
+                break
+            again_low, again_high = low[rows].repeat_interleave(copies, 0), high[rows].repeat_interleave(copies, 0)
+            again = _uniform((int(rows.numel()) * copies, len(PARAMETERS)), again_low, again_high, generator)
+            placed = team_starts(
+                again,
+                lead[rows].repeat_interleave(copies),
+                generator,
+                placement=self.placement,
+                shared_range=torch.stack((again_low[:, robot_ball], again_high[:, robot_ball]), dim=1),
+                lane_guard=bool(self._ranges[robot_ball, UPPER] < LANE_GUARD_UNTIL_M),
+                defense=defense[rows].repeat_interleave(copies),
+            )
+            row_fits = placed[4].view(-1, copies)
+            found = row_fits.any(dim=1)
+            pick = (torch.arange(rows.numel()) * copies + row_fits.to(torch.uint8).argmax(dim=1))[found]
+            done = rows[found]
+            values[done] = again[pick]
+            robot[done], yaw[done], ball[done], red_side[done] = (part[pick] for part in placed[:4])
+            fits[done] = True
+            retry[done] = False
         # Knobs the design does not use have no value (evaluation starts use
         # them all); the defense knob has one in defense episodes.
         no_value = (kind != EVAL)[:, None] & unused[None, :]
@@ -909,6 +965,8 @@ class TeamADR:
             low_threshold=float(setting("adr_low_threshold", 0.2)),
             high_threshold=float(setting("adr_high_threshold", 0.4)),
             seed=seed,
+            lead_stages=parse_lead_stages(str(setting("lead_stages", DEFAULT_LEAD_STAGES))),
+            placement_retries=int(setting("placement_retries", 0)),
         )
         sampler.load_state_dict(adr_state)
         sampler.generator.manual_seed(int(seed))

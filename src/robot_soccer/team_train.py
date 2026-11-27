@@ -135,6 +135,14 @@ def _parser() -> argparse.ArgumentParser:
         "team_adr) once every attack stage has opened; 0 = none",
     )
     parser.add_argument(
+        "--defense-trigger-m",
+        type=float,
+        default=2.5,
+        help="defense episodes also wait until self-play scores at least half the time from a ball this far from "
+        "goal (team_adr scoring band; 2.5 = DEFENSE_TRIGGER_BALL_GOAL_M); 0 = start them as soon as every attack "
+        "stage has opened",
+    )
+    parser.add_argument(
         "--floor-contact-penalty",
         type=float,
         default=1.0,
@@ -414,6 +422,7 @@ def run(args: argparse.Namespace) -> int:
         seed=args.seed,
         lead_stages=parse_lead_stages(args.lead_stages),
         placement_retries=args.placement_retries,
+        defense_trigger_m=args.defense_trigger_m,
     )
     gate = BestPolicyGate(window=args.gate_window, threshold=args.gate_threshold)
     evaluation = MatchRecord(kind=EVAL, window=args.eval_window, current_opponent_only=False)

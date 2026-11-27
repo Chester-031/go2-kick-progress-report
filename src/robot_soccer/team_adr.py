@@ -84,7 +84,13 @@ the whole ADR range, whose edges sit where it scores 20-40% of the time,
 with the ball at least ``DEFENSE_MIN_BALL_GOAL_M`` from goal to leave room
 for the defenders; so the attacker alone would usually score from there.
 Defense episodes only start once every attack stage has opened and the
-ball-goal band reaches ``DEFENSE_TRIGGER_BALL_GOAL_M`` (``defense_active``).
+ball-goal band reaches ``defense_trigger_m`` (``DEFENSE_TRIGGER_BALL_GOAL_M``
+by default; ``defense_active``).  The band is measured in self-play, so as
+the policy learns to defend it narrows: on 2026-11-26 it never reached 2.5 m
+in two of three seeds over 16,000 updates and those seeds played no defense
+episodes at all.  A lower trigger (0: as soon as the stages have opened)
+starts them anyway, the ball then drawn out to at least
+``DEFENSE_TRIGGER_BALL_GOAL_M`` from goal even where the band ends nearer.
 A ``probe_share`` of them probe the defense knob, in self-play: the
 learner attacks itself, so success = the attack did not score measures
 defense against an attacker that can score (a versus-best probe would
@@ -421,6 +427,7 @@ class TeamADR:
         design: str = "shared",
         defense_share: float = 0.0,
         placement_retries: int = 0,
+        defense_trigger_m: float = DEFENSE_TRIGGER_BALL_GOAL_M,
     ) -> None:
         if min(num_versus_best_envs, num_eval_envs) < 0 or num_versus_best_envs + num_eval_envs > num_envs:
             raise ValueError("versus-best and evaluation slots must fit in num_envs")
@@ -437,6 +444,9 @@ class TeamADR:
         if placement_retries < 0:
             raise ValueError("placement_retries must not be negative")
         self.placement_retries = int(placement_retries)
+        if not defense_trigger_m >= 0.0:
+            raise ValueError("defense_trigger_m must not be negative")
+        self.defense_trigger_m = float(defense_trigger_m)
         if defense_share > 0.0 and design == "ball":
             raise ValueError("defense episodes need a lead attacker: not with the ball design")
         self.defense_share = float(defense_share)
@@ -556,14 +566,15 @@ class TeamADR:
     def defense_active(self) -> bool:
         """Whether defense episodes are being played: they are asked for
         (``defense_share``), every attack stage has opened, and the attacker
-        scores from a ball DEFENSE_TRIGGER_BALL_GOAL_M from goal
-        (``scoring_band_high``), far enough out for defenders to fit."""
+        scores from a ball ``defense_trigger_m`` from goal
+        (``scoring_band_high``; DEFENSE_TRIGGER_BALL_GOAL_M by default, far
+        enough out for defenders to fit; 0: no condition on the band)."""
 
-        return (
-            self.defense_share > 0.0
-            and self.lead_done
-            and float(self.scoring_band_high()[PARAMETER_INDEX["ball_goal_distance_m"]]) >= DEFENSE_TRIGGER_BALL_GOAL_M
-        )
+        if not (self.defense_share > 0.0 and self.lead_done):
+            return False
+        if self.defense_trigger_m <= 0.0:
+            return True
+        return float(self.scoring_band_high()[PARAMETER_INDEX["ball_goal_distance_m"]]) >= self.defense_trigger_m
 
     def _open_gate_if_due(self) -> None:
         while not self.lead_done:
@@ -636,6 +647,11 @@ class TeamADR:
             )[defense[:, None] & ~unused[None, :]]
             ball_goal = PARAMETER_INDEX["ball_goal_distance_m"]
             low[defense, ball_goal] = low[defense, ball_goal].clamp(min=DEFENSE_MIN_BALL_GOAL_M)
+            # A lowered trigger can start defense while the band ends short of
+            # DEFENSE_MIN_BALL_GOAL_M: the ball still goes out to at least
+            # DEFENSE_TRIGGER_BALL_GOAL_M (with the default trigger the band
+            # already reaches it, so this changes nothing).
+            high[defense, ball_goal] = high[defense, ball_goal].clamp(min=DEFENSE_TRIGGER_BALL_GOAL_M)
         # Evaluation episodes: a fixed difficulty's ranges, either team attacking.
         difficulty = torch.full((count,), -1.0, dtype=torch.float64)
         eval_rows = torch.nonzero(kind == EVAL).flatten()
@@ -967,6 +983,7 @@ class TeamADR:
             seed=seed,
             lead_stages=parse_lead_stages(str(setting("lead_stages", DEFAULT_LEAD_STAGES))),
             placement_retries=int(setting("placement_retries", 0)),
+            defense_trigger_m=float(setting("defense_trigger_m", DEFENSE_TRIGGER_BALL_GOAL_M)),
         )
         sampler.load_state_dict(adr_state)
         sampler.generator.manual_seed(int(seed))

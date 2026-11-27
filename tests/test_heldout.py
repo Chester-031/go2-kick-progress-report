@@ -11,9 +11,11 @@ from torch import nn
 from robot_soccer.config import POLICY_OBSERVATION_DIM
 from robot_soccer.heldout import (
     CONDITIONS,
+    DEFENSE_CONDITIONS,
     HELDOUT_SEED_BASE,
     BankSampler,
     TeamPolicy,
+    defense_condition_starts,
     heldout_bank,
     play,
     red_scores,
@@ -23,7 +25,16 @@ from robot_soccer.heldout import (
 )
 from robot_soccer.shaping import PotentialShaping, ShapingWeights
 from robot_soccer.task_limits import GOAL_CENTER_X_M, TERMINAL_GOAL_HALF_WIDTH_M
-from robot_soccer.team_adr import BLUE, PARAMETER_INDEX, RED, TeamADR, start_is_legal
+from robot_soccer.team_adr import (
+    BLUE,
+    DEFENDER_SPOTS_M,
+    DEFENSE_MIN_BALL_GOAL_M,
+    PARAMETER_INDEX,
+    RED,
+    ROBOT_FIELD_LIMIT_XY,
+    TeamADR,
+    start_is_legal,
+)
 from robot_soccer.team_env import TEAM_OBSERVATION_DIM, TeamSoccerEnv
 from tests.fake_team_scene import FakeTeamScene
 
@@ -82,6 +93,52 @@ class BankTest(unittest.TestCase):
             self.assertTrue(torch.equal(getattr(twice, name), getattr(bank, name)), name)
         for name in ("advantaged_team", "lead_robot"):
             self.assertTrue(torch.equal(twice.tags[name], bank.tags[name]), name)
+
+
+class DefenseConditionTest(unittest.TestCase):
+    """``defX``: the defenders X m from their block spots between the goal
+    and a ball at least 2 m out; red attacks as drawn and defends swapped."""
+
+    def test_appending_defense_keeps_the_other_conditions(self) -> None:
+        plain = heldout_bank(CONDITIONS, starts=16)
+        both = heldout_bank(CONDITIONS + DEFENSE_CONDITIONS, starts=16)
+        rows = both.tags["condition"] < len(CONDITIONS)
+        for name in ("robot_xy", "robot_yaw", "ball_xy", "red_goal_side"):
+            self.assertTrue(torch.equal(getattr(both, name)[rows], getattr(plain, name)), name)
+        self.assertEqual(int((~rows).sum()), len(DEFENSE_CONDITIONS) * 2 * 16)
+
+    def test_defenders_start_off_their_spots_in_front_of_a_far_ball(self) -> None:
+        starts = 96
+        bank = heldout_bank(DEFENSE_CONDITIONS, starts=starts)
+        tags = bank.tags
+        self.assertTrue(bool(start_is_legal(bank.robot_xy.double(), bank.ball_xy.double()).all()))
+        self.assertTrue(bool((tags["advantaged_team"][~tags["swapped"]] == RED).all()))
+        self.assertTrue(bool((tags["advantaged_team"][tags["swapped"]] == BLUE).all()))
+        self.assertTrue(bool((tags["lead_robot"] // 2 == tags["advantaged_team"]).all()))
+        for index, condition in enumerate(DEFENSE_CONDITIONS):
+            radius = float(condition[3:])
+            mine = tags["condition"] == index
+            rows = torch.nonzero(mine).flatten()
+            attacking = tags["advantaged_team"][rows]
+            side = torch.where(attacking == RED, bank.red_goal_side[rows], -bank.red_goal_side[rows]).double()
+            goal = torch.stack((side * GOAL_CENTER_X_M, torch.zeros_like(side)), dim=1)
+            ball = bank.ball_xy[rows].double()
+            self.assertGreaterEqual(float(torch.linalg.vector_norm(ball - goal, dim=1).min()), DEFENSE_MIN_BALL_GOAL_M - 1e-4)
+            unit = (ball - goal) / torch.linalg.vector_norm(ball - goal, dim=1, keepdim=True)
+            defending = 1 - attacking
+            limit = torch.tensor(ROBOT_FIELD_LIMIT_XY, dtype=torch.float64)
+            for order, along in enumerate(DEFENDER_SPOTS_M):
+                slot = 2 * defending + order
+                defender = bank.robot_xy[rows, slot].double()
+                spot = torch.maximum(torch.minimum(goal + along * unit, limit), -limit)
+                distance = torch.linalg.vector_norm(defender - spot, dim=1)
+                torch.testing.assert_close(distance, torch.full_like(distance, radius), atol=1e-4, rtol=0.0)
+        again = heldout_bank(DEFENSE_CONDITIONS, starts=starts)
+        self.assertTrue(torch.equal(again.robot_xy, bank.robot_xy))
+
+    def test_out_of_range_spot_distances_are_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            defense_condition_starts(5.0, 4, 1)
 
 
 class PlayTest(unittest.TestCase):

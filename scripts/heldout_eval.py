@@ -6,7 +6,10 @@ mean action plus its own noise, as training plays; ``mean``: the mean
 action), blue the frozen ``--blue`` checkpoint's mean action every tick.
 Starts come from the held-out bank: per condition (``--conditions``:
 fixed difficulties ``d0.25``, ``d0.5``, ``d1`` as in training's evaluation
-slots, red attacking, and ``field``, whole-field match starts) ``--starts``
+slots, red attacking, ``field``, whole-field match starts, and on request
+``def0.5``, ``def1``, ``def2``: defenders that far from their block spots
+in front of a ball at least 2 m out, red attacking and, swapped, defending
+against the frozen striker) ``--starts``
 base starts drawn with seeds from ``--seed-base`` (990000, away from
 training's 83001), each played as drawn and with the teams swapped.  Every
 bank row has its own environment slot (conditions x 2 x starts slots), so
@@ -50,7 +53,12 @@ def main() -> None:
     parser.add_argument("--red", type=Path, nargs="+", required=True, help="2v2 checkpoints to evaluate")
     parser.add_argument("--blue", type=Path, required=True, help="frozen opponent checkpoint (mean action)")
     parser.add_argument("--red-modes", default="sampled,mean", help="comma list of sampled, mean")
-    parser.add_argument("--conditions", default="d0.25,d0.5,d1,field")
+    parser.add_argument(
+        "--conditions",
+        default="d0.25,d0.5,d1,field",
+        help="comma list of dX (fixed difficulty X), field, and defX (defense: the defenders X m from their block "
+        "spots, e.g. def0.5,def1,def2; put them after the others, which keep their seeds)",
+    )
     parser.add_argument("--starts", type=int, default=128, help="base starts per condition (each played twice)")
     parser.add_argument("--seed-base", type=int, default=990000, help="condition i draws its starts with seed base + i")
     parser.add_argument("--action-seed", type=int, default=991000, help="noise of sampled red actions")

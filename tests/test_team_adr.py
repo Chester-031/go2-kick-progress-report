@@ -848,5 +848,64 @@ class PlacementRetryTest(unittest.TestCase):
         self.assertEqual(ball_goal, adr.lead_stages[1][0])
 
 
+class DefenseTriggerTest(unittest.TestCase):
+    """``defense_trigger_m``: the ball-goal scoring band defense episodes wait
+    for (2026-11-26: it never reached 2.5 m in two of three seeds in 16,000
+    updates, so those seeds never defended)."""
+
+    def test_a_zero_trigger_defends_once_the_stages_open_whatever_the_band(self) -> None:
+        waiting = TeamADR(num_envs=400, num_versus_best_envs=0, seed=4, defense_share=1.0, defense_trigger_m=0.0)
+        self.assertFalse(waiting.defense_active)
+        self.assertFalse(bool(waiting(torch.arange(400)).tags["defense"].any()))
+        # The attacker only scores from up to 1.5 m: the default trigger waits.
+        default = defense_ready(TeamADR(num_envs=400, num_versus_best_envs=0, seed=4, defense_share=1.0), 1.5)
+        self.assertFalse(default.defense_active)
+        eager = defense_ready(
+            TeamADR(num_envs=400, num_versus_best_envs=0, seed=4, defense_share=1.0, defense_trigger_m=0.0), 1.5
+        )
+        self.assertTrue(eager.defense_active)
+        band = float(eager.scoring_band_high()[PARAMETER_INDEX["ball_goal_distance_m"]])
+        self.assertLess(band, DEFENSE_MIN_BALL_GOAL_M)
+        start = eager(torch.arange(400))
+        defense = start.tags["defense"]
+        self.assertGreater(int(defense.sum()), 300)
+        # The band ends short of where defenders fit: the ball goes out to
+        # DEFENSE_MIN_BALL_GOAL_M .. DEFENSE_TRIGGER_BALL_GOAL_M instead.
+        ball_goal = start.tags["knob_values"][defense, PARAMETER_INDEX["ball_goal_distance_m"]]
+        self.assertGreaterEqual(float(ball_goal.min()), DEFENSE_MIN_BALL_GOAL_M - 1e-4)
+        self.assertLessEqual(float(ball_goal.max()), team_adr.DEFENSE_TRIGGER_BALL_GOAL_M + 1e-4)
+        self.assertGreater(float(ball_goal.max()), DEFENSE_MIN_BALL_GOAL_M + 0.2)
+        rows = torch.nonzero(defense).flatten()
+        self.assertTrue(bool(start_is_legal(start.robot_xy[rows].double(), start.ball_xy[rows].double()).all()))
+
+    def test_a_trigger_between_waits_for_its_band(self) -> None:
+        low = defense_ready(
+            TeamADR(num_envs=200, num_versus_best_envs=0, seed=4, defense_share=1.0, defense_trigger_m=2.0), 2.3
+        )
+        self.assertTrue(low.defense_active)
+        high = defense_ready(
+            TeamADR(num_envs=200, num_versus_best_envs=0, seed=4, defense_share=1.0, defense_trigger_m=3.0), 2.8
+        )
+        self.assertFalse(high.defense_active)
+
+    def test_the_trigger_must_not_be_negative(self) -> None:
+        with self.assertRaises(ValueError):
+            TeamADR(num_envs=8, num_versus_best_envs=0, defense_trigger_m=-1.0)
+
+    def test_the_training_sampler_keeps_the_run_trigger(self) -> None:
+        adr = defense_ready(
+            TeamADR(num_envs=64, num_versus_best_envs=0, design="shared", defense_share=0.5, defense_trigger_m=0.0,
+                    seed=3), 1.5,
+        )
+        run_info = {"adr_design": "shared", "defense_share": 0.5, "arguments": {"defense_trigger_m": "0.0"}}
+        sampler = TeamADR.training_sampler(adr.state_dict(), run_info, num_envs=64, seed=5)
+        self.assertEqual(sampler.defense_trigger_m, 0.0)
+        self.assertTrue(sampler.defense_active)
+        older = TeamADR.training_sampler(adr.state_dict(), {"adr_design": "shared", "defense_share": 0.5},
+                                         num_envs=64, seed=5)
+        self.assertEqual(older.defense_trigger_m, team_adr.DEFENSE_TRIGGER_BALL_GOAL_M)
+        self.assertFalse(older.defense_active)
+
+
 if __name__ == "__main__":
     unittest.main()

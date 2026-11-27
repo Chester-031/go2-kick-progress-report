@@ -18,7 +18,15 @@ Isaac):
   by default): the fixed difficulties 0.25, 0.5 and 1 exactly as training's
   evaluation slots draw them (``TeamADR.difficulty_ranges``, minimum
   placement), red attacking, and ``field``, the symmetric whole-field match
-  starts;
+  starts; and on request (``DEFENSE_CONDITIONS``) ``defX``: difficulty-0.5
+  attacks with the ball at least ``DEFENSE_MIN_BALL_GOAL_M`` from goal and
+  both defenders X m from their block spots (``team_adr``'s defense-episode
+  placement), red attacking as drawn and defending swapped.  In the
+  difficulty conditions the defenders start at least the team knob's
+  distance from the ball (3.3 m at d0.5), too far to stop a frozen striker
+  that starts within about 2.3 m of a ball about 2.3 m from goal, so red's
+  "defending" score there is about 0 whatever the checkpoint; ``defX``
+  measures defense;
 - every base start is played twice, as drawn and with the teams swapped
   (``swap_teams``: red takes blue's robots, goal and role), so in the
   difficulty conditions red attacks in one and defends the same position
@@ -40,11 +48,35 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 
 from .config import POLICY_OBSERVATION_DIM
-from .team_adr import BLUE, EVAL, MATCH, NUM_ROBOTS, RED, TeamADR, TeamStart, match_starts
+from .team_adr import (
+    _START_CANDIDATES,
+    BLUE,
+    DEFENSE,
+    DEFENSE_MIN_BALL_GOAL_M,
+    EVAL,
+    LOWER,
+    MATCH,
+    NUM_ROBOTS,
+    PARAMETER_INDEX,
+    PARAMETERS,
+    RED,
+    TeamADR,
+    TeamStart,
+    _uniform,
+    match_starts,
+    team_starts,
+)
 from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS
 
 HELDOUT_SEED_BASE = 990000
 CONDITIONS = ("d0.25", "d0.5", "d1", "field")
+# Defense conditions (``defense_condition_starts``): the defenders this many
+# metres from their block spots; run them after CONDITIONS so that those
+# keep their seeds (condition i draws with seed base + i).
+DEFENSE_CONDITIONS = ("def0.5", "def1", "def2")
+DEFENSE_ATTACK_DIFFICULTY = 0.5
+# Rounds of _START_CANDIDATES draws a defense start gets before it gives up.
+_DEFENSE_DRAW_ROUNDS = 16
 RED_MODES = ("sampled", "mean")
 # Robot slots after swapping the teams: red takes blue's robots and back.
 SWAPPED_SLOTS = (2, 3, 0, 1)
@@ -97,8 +129,10 @@ def condition_starts(condition: str, starts: int, seed: int) -> TeamStart:
     ``dX`` draws training's evaluation-slot starts at fixed difficulty X
     and turns each so that red attacks (a start that does not fit falls
     back to a match start there too, with no attacker); ``field`` draws
-    match starts."""
+    match starts; ``defX`` draws ``defense_condition_starts(X)``."""
 
+    if condition.startswith("def"):
+        return defense_condition_starts(float(condition[3:]), starts, seed)
     if condition == "field":
         generator = torch.Generator().manual_seed(int(seed))
         robot, yaw, ball, side = match_starts(starts, generator)
@@ -143,6 +177,68 @@ def condition_starts(condition: str, starts: int, seed: int) -> TeamStart:
         for name, value in turned.tags.items():
             base.tags[name][blue_attacks] = value
     return base
+
+
+def defense_condition_starts(spot_distance: float, starts: int, seed: int) -> TeamStart:
+    """``starts`` defense starts, deterministic in ``seed``: red's lead
+    attacker and the ball from the fixed difficulty
+    ``DEFENSE_ATTACK_DIFFICULTY`` ranges with the ball at least
+    ``DEFENSE_MIN_BALL_GOAL_M`` from the goal red attacks, blue's two robots
+    ``spot_distance`` m from their block spots in a random direction
+    (``team_starts`` with ``defense``: a keeper spot 0.7 m and a second spot
+    1.6 m out on the line from that goal's centre to the ball), red's other
+    robot at least the team knob's distance from the ball (minimum
+    placement).  Swapped (``heldout_bank``), the blue striker attacks the
+    same ball and red's robots stand at the block spots."""
+
+    if not 0.0 <= spot_distance <= PARAMETERS[DEFENSE].maximum:
+        raise ValueError(f"defender spot distance {spot_distance} outside [0, {PARAMETERS[DEFENSE].maximum}]")
+    generator = torch.Generator().manual_seed(int(seed))
+    ranges = TeamADR.difficulty_ranges(DEFENSE_ATTACK_DIFFICULTY)
+    ball_goal = PARAMETER_INDEX["ball_goal_distance_m"]
+    ranges[ball_goal, LOWER] = max(float(ranges[ball_goal, LOWER]), DEFENSE_MIN_BALL_GOAL_M)
+    ranges[DEFENSE] = float(spot_distance)
+    lead = torch.randint(0, 2, (starts,), generator=generator)
+    values = torch.zeros(starts, len(PARAMETERS), dtype=torch.float64)
+    robot = torch.zeros(starts, NUM_ROBOTS, 2, dtype=torch.float64)
+    yaw = torch.zeros(starts, NUM_ROBOTS, dtype=torch.float64)
+    ball = torch.zeros(starts, 2, dtype=torch.float64)
+    red_side = torch.ones(starts, dtype=torch.long)
+    todo = torch.arange(starts)
+    copies = _START_CANDIDATES
+    for _ in range(_DEFENSE_DRAW_ROUNDS):
+        if todo.numel() == 0:
+            break
+        count = int(todo.numel())
+        drawn = _uniform(
+            (count * copies, len(PARAMETERS)), ranges[:, 0].expand(count * copies, -1),
+            ranges[:, 1].expand(count * copies, -1), generator,
+        )
+        placed = team_starts(
+            drawn, lead[todo].repeat_interleave(copies), generator, placement="minimum",
+            defense=torch.ones(count * copies, dtype=torch.bool),
+        )
+        row_fits = placed[4].view(count, copies)
+        found = row_fits.any(dim=1)
+        pick = (torch.arange(count) * copies + row_fits.to(torch.uint8).argmax(dim=1))[found]
+        done = todo[found]
+        values[done] = drawn[pick]
+        robot[done], yaw[done], ball[done], red_side[done] = (part[pick] for part in placed[:4])
+        todo = todo[~found]
+    if todo.numel():
+        raise RuntimeError(f"{int(todo.numel())} defense starts at {spot_distance} m did not fit")
+    return TeamStart(
+        robot_xy=robot.float(),
+        robot_yaw=torch.atan2(torch.sin(yaw), torch.cos(yaw)).float(),
+        ball_xy=ball.float(),
+        red_goal_side=red_side.long(),
+        tags={
+            "kind": torch.full((starts,), EVAL, dtype=torch.long),
+            "advantaged_team": torch.full((starts,), RED, dtype=torch.long),
+            "lead_robot": lead.long(),
+            "eval_difficulty": torch.full((starts,), DEFENSE_ATTACK_DIFFICULTY),
+        },
+    )
 
 
 def heldout_bank(

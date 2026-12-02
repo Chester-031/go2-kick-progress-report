@@ -227,6 +227,12 @@ class SummaryTest(unittest.TestCase):
         self.assertAlmostEqual(summary["mean_red_goal_seconds"], 1.0)
         self.assertAlmostEqual(summary["falls_per_red_robot"], 2 / 6)
         self.assertAlmostEqual(summary["red_floor_share"], 4.0 / (2 * 23.0))
+        self.assertAlmostEqual(summary["blue_floor_share"], 4.0 / (2 * 23.0))
+        # Blue down longer than red: each team's share counts only its robots.
+        uneven = {**records, "floor_seconds": torch.tensor([[0.0] * 4, [2.0, 2.0, 5.0, 5.0], [0.0, 0.0, 1.0, 1.0]])}
+        uneven_summary = summarize_rows(uneven, torch.arange(3), 0.02)
+        self.assertAlmostEqual(uneven_summary["red_floor_share"], 4.0 / (2 * 23.0))
+        self.assertAlmostEqual(uneven_summary["blue_floor_share"], 12.0 / (2 * 23.0))
         self.assertAlmostEqual(summary["teammate_contact_share"], 1.6 / (4 * 23.0))
         self.assertAlmostEqual(summary["red_teammate_contact_share"], 0.8 / (2 * 23.0))
         self.assertIsNone(summarize_rows({**records, "red_goal": torch.zeros(3, dtype=torch.bool)},

@@ -369,7 +369,8 @@ def summarize_rows(records: Mapping[str, torch.Tensor], rows: torch.Tensor, step
     wins, draws (timeouts and balls out), losses and score (W + D/2) / N;
     timeouts; mean seconds to a goal (either team's) and to a red goal;
     red's falls per robot; red's floor share and both contact shares pooled
-    over red's robot-seconds; and the contact shares of all four robots."""
+    over red's robot-seconds; blue's floor share, pooled the same way; and
+    the contact shares of all four robots."""
 
     rows = rows.flatten()
     count = int(rows.numel())
@@ -406,6 +407,8 @@ def summarize_rows(records: Mapping[str, torch.Tensor], rows: torch.Tensor, step
         "mean_seconds": float(seconds.mean()),
         "falls_per_red_robot": float(records["falls"][rows][:, :2].double().mean()),
         "red_floor_share": pooled("floor_seconds", slice(0, 2), red_seconds),
+        # The opponent's too: a frozen team down on the floor is a weaker test.
+        "blue_floor_share": pooled("floor_seconds", slice(2, NUM_ROBOTS), red_seconds),
         "red_teammate_contact_share": pooled("teammate_contact_seconds", slice(0, 2), red_seconds),
         "red_opponent_contact_share": pooled("opponent_contact_seconds", slice(0, 2), red_seconds),
         "teammate_contact_share": pooled("teammate_contact_seconds", slice(0, NUM_ROBOTS), all_seconds),

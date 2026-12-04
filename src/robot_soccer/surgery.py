@@ -22,7 +22,7 @@ policy is still a plain MLP that ``frozen_actor``-style loaders read
   damping;
 - ``dz=K:D``: a dead-zone spring, ``K`` N m/rad more stiffness only for
   the part of a joint's offset beyond ``D`` rad either way
-  (``add_hidden_path``: two sharp ELU units per joint, ``deadzone_units``),
+  (``add_hidden_path``: two sharp ELU hinges per joint, ``deadzone_units``),
   so ordinary strides keep the striker's own gait and deep bends are
   pushed back.
 
@@ -51,8 +51,10 @@ NUM_JOINTS = 12
 # Isaac Lab's Go2 joint order (the order of the joint observations and
 # actions); ``striker_floor.py`` checks it against the scene.
 GO2_JOINT_NAMES = tuple(f"{leg}_{part}_joint" for part in ("hip", "thigh", "calf") for leg in ("FL", "FR", "RL", "RR"))
-# ELU(SHARPNESS z) / SHARPNESS is relu(z) to within 1 / SHARPNESS.
-SHARPNESS = 50.0
+# ELU(SHARPNESS z) / SHARPNESS is relu(z) to within 1 / SHARPNESS: outside
+# a dead zone the idle unit of the pair sits at -1, an offset of gain / SHARPNESS
+# (0.008 action units for 50 N m/rad); pass-through values stay below the margin.
+SHARPNESS = 1000.0
 # The velocity drive (direct_env_cfg): target velocity = scale x action,
 # torque = damping x (target - velocity) + 25 x (standing pose - position).
 VELOCITY_ACTION_SCALE = 6.0

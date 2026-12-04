@@ -181,6 +181,62 @@ class FloorContactTest(unittest.TestCase):
         torch.testing.assert_close(episodes["floor_seconds"][0], torch.tensor([0.0, 0.0, 0.0, 4 * scenes[0].step_dt]))
 
 
+class FallTest(unittest.TestCase):
+    """Falling ends nothing, as in the single-robot task
+    (``tests/test_terminations.py``): a robot tipped over on the floor, its
+    base pressed on it, leaves the episode running to the next goal or the
+    horizon, a goal its team scores while it is down counts, and the
+    episode records the fall and the time down."""
+
+    @staticmethod
+    def knock_down(scene: FakeTeamScene, env: int, robot: int) -> None:
+        """Robot ``robot`` of env ``env`` lies on its side: gravity along its
+        body y axis, every link 5 cm off the floor, the base pressed on it."""
+
+        data = scene.robots[robot].data
+        data.projected_gravity_b[env] = torch.tensor([0.0, -1.0, 0.0])
+        data.body_pos_w[env, :, 2] = 0.05
+        scene.push_link(env, robot, "base", (0.0, 0.0, 50.0))
+
+    def test_a_fallen_robot_ends_nothing_and_its_team_still_scores(self) -> None:
+        scene, env = make_env()
+        self.knock_down(scene, 0, 2)
+        steps = 100
+        for _ in range(steps):
+            done = env.step(STAND)[2]
+            self.assertFalse(bool(done.any()))
+        # Blue scores in env 0 while robot 2 still lies there.
+        side = -float(env.red_goal_side[0])
+        scene.place_ball(0, (side * (GOAL_CENTER_X_M - 0.05), 0.0), (side * 10.0, 0.0))
+        _, _, done, extras = env.step(STAND)
+        episodes = extras["episodes"]
+        self.assertEqual(done.tolist(), [True, False])
+        self.assertTrue(bool(episodes["blue_goal"][0]))
+        self.assertEqual(int(episodes["episode_steps"][0]), steps + 1)
+        self.assertEqual(episodes["falls"][0].tolist(), [0, 0, 1, 0])
+        self.assertEqual(episodes["floor_touchdowns"][0].tolist(), [0, 0, 1, 0])
+        self.assertAlmostEqual(float(episodes["floor_seconds"][0, 2]), (steps + 1) * scene.step_dt, places=4)
+
+    def test_every_robot_down_all_episode_still_plays_to_the_horizon(self) -> None:
+        scene = FakeTeamScene(num_envs=2)
+        env = TeamSoccerEnv(
+            scene=scene,
+            reset_sampler=TeamADR(num_envs=2, num_versus_best_envs=0, seed=5),
+            shaping=PotentialShaping(ShapingWeights(), gamma=0.99),
+            episode_seconds=1.0,
+        )
+        for robot in range(4):
+            self.knock_down(scene, 0, robot)
+        for _ in range(env.max_episode_length - 1):
+            done = env.step(STAND)[2]
+            self.assertFalse(bool(done.any()))
+        _, _, done, extras = env.step(STAND)
+        episodes = extras["episodes"]
+        self.assertEqual(done.tolist(), [True, True])
+        self.assertEqual(episodes["timeout"].tolist(), [True, True])
+        self.assertEqual(episodes["falls"][0].tolist(), [1, 1, 1, 1])
+        self.assertEqual(episodes["falls"][1].tolist(), [0, 0, 0, 0])
+
 
 class RobotContactTest(unittest.TestCase):
     """Both robots of a contact are charged, teammates and opponents alike,

@@ -30,6 +30,9 @@ policy is still a plain MLP that ``frozen_actor``-style loaders read
   play): it keeps steering its legs to the posture it is used to seeing,
   which leaves them ``F`` of the way back toward standing (first-layer bias
   only, ``shift_inputs``).
+- ``p2v``: a position-control policy (joint targets 0.25 rad per unit
+  around the standing pose, Kp 25, Kd 0.5) rewritten to drive the velocity
+  scene with the same joint torques (``position_to_velocity``).
 
 ``spring``, ``damp``, ``dz`` and ``lift`` take ``@thigh/calf``-style joint groups
 (``hip``, ``thigh``, ``calf``; default every joint).
@@ -52,6 +55,7 @@ from torch import nn
 PROJECTED_GRAVITY_COLUMNS = slice(6, 9)
 JOINT_POSITION_COLUMNS = slice(12, 24)
 JOINT_VELOCITY_COLUMNS = slice(24, 36)
+LAST_ACTION_COLUMNS = slice(36, 48)
 NUM_JOINTS = 12
 # Isaac Lab's Go2 joint order (the order of the joint observations and
 # actions); ``striker_floor.py`` checks it against the scene.
@@ -64,6 +68,11 @@ SHARPNESS = 1000.0
 # torque = damping x (target - velocity) + 25 x (standing pose - position).
 VELOCITY_ACTION_SCALE = 6.0
 VELOCITY_DRIVE_DAMPING = 1.0
+# The position scene's drive: target = standing pose + scale x action,
+# torque = 25 x (target - position) - 0.5 x velocity (same spring).
+POSITION_ACTION_SCALE = 0.25
+POSITION_DRIVE_DAMPING = 0.5
+DRIVE_STIFFNESS = 25.0
 # Pre-activation offset that keeps a pass-through unit in ELU's identity
 # range (ELU(z) = z for z > 0): observations are clipped to +-100, so the
 # spring and damping paths stay within +-420 (float32 spacing near 1e3: 6e-5).
@@ -254,6 +263,32 @@ def damping_weight(damping: float, inputs: int = 70, mask: torch.Tensor | None =
     return weight
 
 
+def position_to_velocity(actor: nn.Sequential) -> nn.Sequential:
+    """A position-control policy rewritten for the velocity scene so that
+    the drive applies the torque the position drive would have.  Both
+    drives pull toward the standing pose with the same 25 N m/rad, so
+    25 (q0 + 0.25 a_p - q) - 0.5 qd = 25 (q0 - q) + 1.0 (6 a_v - qd) gives
+    a_v = r a_p + c qd, r = 25 x 0.25 / 6, c = (1.0 - 0.5) / 6: the output
+    layer times r plus an exact linear path from the joint velocities.  The
+    last-action features it reads were its own a_p; here the scene shows
+    a_v, so the first layer reads (a_v - c qd) / r instead (with this tick's
+    joint velocities for the last tick's: the one approximation)."""
+
+    r = DRIVE_STIFFNESS * POSITION_ACTION_SCALE / (VELOCITY_DRIVE_DAMPING * VELOCITY_ACTION_SCALE)
+    c = (VELOCITY_DRIVE_DAMPING - POSITION_DRIVE_DAMPING) / (VELOCITY_DRIVE_DAMPING * VELOCITY_ACTION_SCALE)
+    layers = [copy.deepcopy(layer) for layer in _layers(actor)]
+    first = layers[0]
+    inputs = first.in_features
+    with torch.no_grad():
+        last_action = first.weight[:, LAST_ACTION_COLUMNS].clone()
+        first.weight[:, LAST_ACTION_COLUMNS] = last_action / r
+        first.weight[:, JOINT_VELOCITY_COLUMNS] += last_action * (-c / r)
+    converted = scale_output(_rebuild(layers), r)
+    weight = torch.zeros(NUM_JOINTS, inputs)
+    weight[:, JOINT_VELOCITY_COLUMNS] = c * torch.eye(NUM_JOINTS)
+    return add_linear_path(converted, weight)
+
+
 def apply_edits(
     actor: nn.Sequential,
     spec: str,
@@ -272,7 +307,9 @@ def apply_edits(
         name, _, value = part.partition("=")
         value, _, groups = value.partition("@")
         mask = joint_mask(groups, joint_names)
-        if name == "gain":
+        if name == "p2v":
+            edited = position_to_velocity(edited)
+        elif name == "gain":
             edited = scale_output(edited, float(value))
         elif name == "pin":
             pins = {}

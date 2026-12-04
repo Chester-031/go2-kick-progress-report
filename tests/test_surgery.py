@@ -99,6 +99,21 @@ class SurgeryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             surgery.apply_edits(actor, "lift=0.5")
 
+    def test_a_position_policy_drives_the_velocity_scene_with_the_same_torque(self) -> None:
+        actor, x = mlp(), observations()
+        converted = surgery.apply_edits(actor, "p2v")
+        joint_velocity = x[:, surgery.JOINT_VELOCITY_COLUMNS]
+        # What the position policy read as its last action, from the last
+        # velocity action the scene shows (this tick's joint velocities).
+        seen = x.clone()
+        seen[:, surgery.LAST_ACTION_COLUMNS] = (x[:, surgery.LAST_ACTION_COLUMNS] - joint_velocity / 12.0) / (6.25 / 6.0)
+        with torch.no_grad():
+            position_action = actor(seen)
+            velocity_action = converted(x)
+        position_torque = 25.0 * 0.25 * position_action - 0.5 * joint_velocity  # + 25 (q0 - q), the same in both
+        velocity_torque = 1.0 * (6.0 * velocity_action - joint_velocity)
+        torch.testing.assert_close(velocity_torque, position_torque, atol=2e-3, rtol=0)
+
     def test_edits_chain_and_save_as_a_frozen_actor(self) -> None:
         from robot_soccer.team_train import frozen_actor
 

@@ -90,6 +90,8 @@ def main() -> None:
         "head": [i for i, n in enumerate(names) if "Head" in n],
     }
     heights = env.floor_link_height
+    joint_names = list(env.robots[0].joint_names)
+    print(f"[striker] joints {joint_names}", flush=True)
     striker, striker_inputs = frozen_actor(args.striker, device)
     red_actor = red_inputs = None
     red_ticks = 1
@@ -206,7 +208,7 @@ def main() -> None:
         args.save_dir.mkdir(parents=True, exist_ok=True)
     std = torch.load(args.striker, map_location="cpu", weights_only=True)["model_state_dict"].get("std")
     for spec in args.edits.split(";"):
-        actor = apply_edits(striker, spec).to(device).eval()
+        actor = apply_edits(striker, spec, joint_names=joint_names).to(device).eval()
         if args.save_dir is not None:
             safe = re.sub(r"[^A-Za-z0-9.=_-]+", "_", spec)
             save_actor(actor, str(args.save_dir / f"striker_{safe}.pt"), std=std, note=f"{args.striker} edited: {spec}")

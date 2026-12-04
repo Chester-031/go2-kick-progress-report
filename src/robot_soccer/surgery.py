@@ -19,7 +19,15 @@ policy is still a plain MLP that ``frozen_actor``-style loaders read
   joint's offset from the standing pose to its velocity target, i.e. ``K``
   N m/rad more stiffness toward the standing pose on top of the drive's 25;
 - ``damp=K``: the same with the joint velocities, ``K`` N m s/rad more
-  damping.
+  damping;
+- ``dz=K:D``: a dead-zone spring, ``K`` N m/rad more stiffness only for
+  the part of a joint's offset beyond ``D`` rad either way
+  (``add_hidden_path``: two sharp ELU units per joint, ``deadzone_units``),
+  so ordinary strides keep the striker's own gait and deep bends are
+  pushed back.
+
+``spring``, ``damp`` and ``dz`` take ``@thigh/calf``-style joint groups
+(``hip``, ``thigh``, ``calf``; default every joint).
 
 ``apply_edits("gain=0.8+spring=25")`` chains them left to right.
 """
@@ -40,6 +48,11 @@ PROJECTED_GRAVITY_COLUMNS = slice(6, 9)
 JOINT_POSITION_COLUMNS = slice(12, 24)
 JOINT_VELOCITY_COLUMNS = slice(24, 36)
 NUM_JOINTS = 12
+# Isaac Lab's Go2 joint order (the order of the joint observations and
+# actions); ``striker_floor.py`` checks it against the scene.
+GO2_JOINT_NAMES = tuple(f"{leg}_{part}_joint" for part in ("hip", "thigh", "calf") for leg in ("FL", "FR", "RL", "RR"))
+# ELU(SHARPNESS z) / SHARPNESS is relu(z) to within 1 / SHARPNESS.
+SHARPNESS = 50.0
 # The velocity drive (direct_env_cfg): target velocity = scale x action,
 # torque = damping x (target - velocity) + 25 x (standing pose - position).
 VELOCITY_ACTION_SCALE = 6.0
@@ -130,26 +143,102 @@ def add_linear_path(actor: nn.Sequential, weight: torch.Tensor, bias: torch.Tens
     return _rebuild(built)
 
 
-def spring_weight(stiffness: float, inputs: int = 70) -> torch.Tensor:
+def add_hidden_path(
+    actor: nn.Sequential, weight: torch.Tensor, bias: torch.Tensor, readout: torch.Tensor
+) -> nn.Sequential:
+    """``actor`` plus ``readout @ ELU(weight @ x + bias)`` on its output, as a
+    wider MLP: the first hidden layer gets the new units, every later hidden
+    layer one pass-through unit per new unit (offset by ``PASS_MARGIN`` into
+    ELU's identity range: ELU >= -1), and the last layer reads them and
+    takes the offset back off."""
+
+    layers = _layers(actor)
+    units, inputs = weight.shape
+    outputs = layers[-1].out_features
+    if bias.shape != (units,) or readout.shape != (outputs, units) or inputs != layers[0].in_features:
+        raise ValueError("weight [units, inputs], bias [units] and readout [outputs, units] must match the actor")
+    device, dtype = layers[0].weight.device, layers[0].weight.dtype
+    weight, bias, readout = (t.to(device=device, dtype=dtype) for t in (weight, bias, readout))
+    eye = torch.eye(units, device=device, dtype=dtype)
+    offset = torch.zeros(units, device=device, dtype=dtype)
+    built: list[nn.Linear] = []
+    for index, layer in enumerate(layers):
+        old_w, old_b = layer.weight.detach(), layer.bias.detach()
+        if index == 0:
+            new_w, new_b = torch.cat((old_w, weight), dim=0), torch.cat((old_b, bias))
+        elif index < len(layers) - 1:
+            top = torch.cat((old_w, torch.zeros(old_w.shape[0], units, device=device, dtype=dtype)), dim=1)
+            low = torch.cat((torch.zeros(units, old_w.shape[1], device=device, dtype=dtype), eye), dim=1)
+            step = PASS_MARGIN if index == 1 else 0.0
+            new_w = torch.cat((top, low), dim=0)
+            new_b = torch.cat((old_b, torch.full((units,), step, device=device, dtype=dtype)))
+            offset = offset + step
+        else:
+            new_w, new_b = torch.cat((old_w, readout), dim=1), old_b - readout @ offset
+        built.append(_linear(new_w, new_b))
+    return _rebuild(built)
+
+
+def joint_mask(groups: str | None, joint_names: Sequence[str] = GO2_JOINT_NAMES) -> torch.Tensor:
+    """``[12]`` bool: the joints of ``groups`` (``thigh/calf``; None or
+    empty: all)."""
+
+    if not groups:
+        return torch.ones(len(joint_names), dtype=torch.bool)
+    wanted = groups.split("/")
+    if any(group not in ("hip", "thigh", "calf") for group in wanted):
+        raise ValueError(f"joint groups are hip, thigh, calf: {groups!r}")
+    return torch.tensor([any(f"_{group}" in name for group in wanted) for name in joint_names])
+
+
+def deadzone_units(
+    stiffness: float, dead: float, mask: torch.Tensor, inputs: int = 70
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``add_hidden_path`` terms of a dead-zone spring: for each joint in
+    ``mask``, units ELU(s (q - dead)) and ELU(s (-q - dead)) (q: its offset
+    from the standing pose, s = ``SHARPNESS``), read out so that its
+    velocity target gets -k (relu(q - dead) - relu(-q - dead)), k the gain
+    that makes ``stiffness`` N m/rad through the drive.  Inside the dead
+    zone both units sit at -1 and cancel."""
+
+    joints = torch.nonzero(mask).flatten()
+    gain = float(stiffness) / (VELOCITY_DRIVE_DAMPING * VELOCITY_ACTION_SCALE)
+    weight = torch.zeros(2 * len(joints), inputs)
+    readout = torch.zeros(NUM_JOINTS, 2 * len(joints))
+    for unit, joint in enumerate(joints.tolist()):
+        column = JOINT_POSITION_COLUMNS.start + joint
+        weight[2 * unit, column], weight[2 * unit + 1, column] = SHARPNESS, -SHARPNESS
+        readout[joint, 2 * unit], readout[joint, 2 * unit + 1] = -gain / SHARPNESS, gain / SHARPNESS
+    bias = torch.full((2 * len(joints),), -SHARPNESS * float(dead))
+    return weight, bias, readout
+
+
+def spring_weight(stiffness: float, inputs: int = 70, mask: torch.Tensor | None = None) -> torch.Tensor:
     """``[12, inputs]`` the action term that adds ``stiffness`` N m/rad
-    toward the standing pose through the velocity drive."""
+    toward the standing pose through the velocity drive (joints in
+    ``mask``; default all)."""
 
     weight = torch.zeros(NUM_JOINTS, inputs)
     gain = -float(stiffness) / (VELOCITY_DRIVE_DAMPING * VELOCITY_ACTION_SCALE)
-    weight[:, JOINT_POSITION_COLUMNS] = gain * torch.eye(NUM_JOINTS)
+    selected = torch.ones(NUM_JOINTS, dtype=torch.bool) if mask is None else mask
+    weight[:, JOINT_POSITION_COLUMNS] = gain * torch.diag(selected.float())
     return weight
 
 
-def damping_weight(damping: float, inputs: int = 70) -> torch.Tensor:
-    """``[12, inputs]`` the action term that adds ``damping`` N m s/rad."""
+def damping_weight(damping: float, inputs: int = 70, mask: torch.Tensor | None = None) -> torch.Tensor:
+    """``[12, inputs]`` the action term that adds ``damping`` N m s/rad
+    (joints in ``mask``; default all)."""
 
     weight = torch.zeros(NUM_JOINTS, inputs)
     gain = -float(damping) / (VELOCITY_DRIVE_DAMPING * VELOCITY_ACTION_SCALE)
-    weight[:, JOINT_VELOCITY_COLUMNS] = gain * torch.eye(NUM_JOINTS)
+    selected = torch.ones(NUM_JOINTS, dtype=torch.bool) if mask is None else mask
+    weight[:, JOINT_VELOCITY_COLUMNS] = gain * torch.diag(selected.float())
     return weight
 
 
-def apply_edits(actor: nn.Sequential, spec: str) -> nn.Sequential:
+def apply_edits(
+    actor: nn.Sequential, spec: str, joint_names: Sequence[str] = GO2_JOINT_NAMES
+) -> nn.Sequential:
     """``actor`` after the edits in ``spec`` (``+``-separated, left to
     right; ``id`` or empty: unchanged)."""
 
@@ -159,6 +248,8 @@ def apply_edits(actor: nn.Sequential, spec: str) -> nn.Sequential:
         if not part or part == "id":
             continue
         name, _, value = part.partition("=")
+        value, _, groups = value.partition("@")
+        mask = joint_mask(groups, joint_names)
         if name == "gain":
             edited = scale_output(edited, float(value))
         elif name == "pin":
@@ -168,9 +259,12 @@ def apply_edits(actor: nn.Sequential, spec: str) -> nn.Sequential:
                 pins[int(column)] = float(pinned)
             edited = pin_inputs(edited, pins)
         elif name == "spring":
-            edited = add_linear_path(edited, spring_weight(float(value), inputs))
+            edited = add_linear_path(edited, spring_weight(float(value), inputs, mask))
         elif name == "damp":
-            edited = add_linear_path(edited, damping_weight(float(value), inputs))
+            edited = add_linear_path(edited, damping_weight(float(value), inputs, mask))
+        elif name == "dz":
+            stiffness, _, dead = value.partition(":")
+            edited = add_hidden_path(edited, *deadzone_units(float(stiffness), float(dead), mask, inputs))
         else:
             raise ValueError(f"unknown edit {part!r}")
     return edited

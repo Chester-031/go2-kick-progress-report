@@ -64,11 +64,33 @@ class SurgeryTest(unittest.TestCase):
         expected[:, 3] = -25.0 * 0.1 / 6.0
         torch.testing.assert_close(change, expected, atol=2e-4, rtol=0)
 
+    def test_a_dead_zone_spring_acts_only_beyond_its_zone(self) -> None:
+        """50 N m/rad beyond 0.3 rad on the calves: a calf 0.2 rad out gets
+        nothing, 0.5 rad out gets 50 x 0.2 / 6 back; thighs never."""
+
+        actor, x = mlp(), observations()
+        x[:, surgery.JOINT_POSITION_COLUMNS] = 0.0
+        edited = surgery.apply_edits(actor, "dz=50:0.3@calf")
+        calf = surgery.GO2_JOINT_NAMES.index("FL_calf_joint")
+        thigh = surgery.GO2_JOINT_NAMES.index("FL_thigh_joint")
+        for joint, offset, expected in ((calf, 0.2, 0.0), (calf, 0.5, -50 * 0.2 / 6), (calf, -0.5, 50 * 0.2 / 6),
+                                        (thigh, 0.5, 0.0)):
+            y = x.clone()
+            y[:, surgery.JOINT_POSITION_COLUMNS.start + joint] = offset
+            with torch.no_grad():
+                change = edited(y) - actor(y)
+            want = torch.zeros(64, 12)
+            want[:, joint] = expected
+            torch.testing.assert_close(change, want, atol=0.02, rtol=0)
+        self.assertEqual(int(surgery.joint_mask("thigh/calf").sum()), 8)
+        with self.assertRaises(ValueError):
+            surgery.joint_mask("tail")
+
     def test_edits_chain_and_save_as_a_frozen_actor(self) -> None:
         from robot_soccer.team_train import frozen_actor
 
         actor, x = mlp(), observations()
-        edited = surgery.apply_edits(actor, "gain=0.8+damp=2+pin=68:1.0")
+        edited = surgery.apply_edits(actor, "gain=0.8+damp=2@hip+pin=68:1.0+dz=40:0.4+spring=5@thigh/calf")
         self.assertTrue(torch.equal(surgery.apply_edits(actor, "id")(x), actor(x)))
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "edited.pt"

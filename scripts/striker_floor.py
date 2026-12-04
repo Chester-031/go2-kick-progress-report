@@ -170,7 +170,7 @@ def main() -> None:
                 for name, value in episodes.items():
                     if name not in columns:
                         columns[name] = torch.zeros((count, *value.shape[1:]), dtype=value.dtype)
-                    columns[name][slots[first].cpu()] = value[first].cpu()
+                    columns[name][slots[first].cpu()] = value[first.to(value.device)].cpu()
                 finished[slots[first]] = True
                 previous[slots] = False
                 last_mate[slots] = -10_000

@@ -25,8 +25,13 @@ policy is still a plain MLP that ``frozen_actor``-style loaders read
   (``add_hidden_path``: two sharp ELU hinges per joint, ``deadzone_units``),
   so ordinary strides keep the striker's own gait and deep bends are
   pushed back.
+- ``lift=F``: the joint positions it reads shifted by ``F`` times its own
+  habitual offsets from the standing pose (``joint_offsets``, measured in
+  play): it keeps steering its legs to the posture it is used to seeing,
+  which leaves them ``F`` of the way back toward standing (first-layer bias
+  only, ``shift_inputs``).
 
-``spring``, ``damp`` and ``dz`` take ``@thigh/calf``-style joint groups
+``spring``, ``damp``, ``dz`` and ``lift`` take ``@thigh/calf``-style joint groups
 (``hip``, ``thigh``, ``calf``; default every joint).
 
 ``apply_edits("gain=0.8+spring=25")`` chains them left to right.
@@ -109,6 +114,17 @@ def pin_inputs(actor: nn.Sequential, values: dict[int, float]) -> nn.Sequential:
         for column, value in values.items():
             first.bias.add_(first.weight[:, column] * float(value))
             first.weight[:, column] = 0.0
+    return _rebuild(layers)
+
+
+def shift_inputs(actor: nn.Sequential, shifts: dict[int, float]) -> nn.Sequential:
+    """``actor`` reading input column ``c`` as its value plus ``shifts[c]``."""
+
+    layers = [copy.deepcopy(layer) for layer in _layers(actor)]
+    first = layers[0]
+    with torch.no_grad():
+        for column, value in shifts.items():
+            first.bias.add_(first.weight[:, column] * float(value))
     return _rebuild(layers)
 
 
@@ -239,10 +255,14 @@ def damping_weight(damping: float, inputs: int = 70, mask: torch.Tensor | None =
 
 
 def apply_edits(
-    actor: nn.Sequential, spec: str, joint_names: Sequence[str] = GO2_JOINT_NAMES
+    actor: nn.Sequential,
+    spec: str,
+    joint_names: Sequence[str] = GO2_JOINT_NAMES,
+    joint_offsets: Sequence[float] | None = None,
 ) -> nn.Sequential:
     """``actor`` after the edits in ``spec`` (``+``-separated, left to
-    right; ``id`` or empty: unchanged)."""
+    right; ``id`` or empty: unchanged).  ``joint_offsets``: the policy's
+    mean joint offsets from the standing pose in play, for ``lift``."""
 
     edited = copy.deepcopy(actor)
     inputs = _layers(edited)[0].in_features
@@ -264,6 +284,14 @@ def apply_edits(
             edited = add_linear_path(edited, spring_weight(float(value), inputs, mask))
         elif name == "damp":
             edited = add_linear_path(edited, damping_weight(float(value), inputs, mask))
+        elif name == "lift":
+            if joint_offsets is None:
+                raise ValueError("lift needs the policy's joint offsets")
+            shifts = {
+                JOINT_POSITION_COLUMNS.start + joint: float(value) * float(joint_offsets[joint])
+                for joint in torch.nonzero(mask).flatten().tolist()
+            }
+            edited = shift_inputs(edited, shifts)
         elif name == "dz":
             stiffness, _, dead = value.partition(":")
             edited = add_hidden_path(edited, *deadzone_units(float(stiffness), float(dead), mask, inputs))

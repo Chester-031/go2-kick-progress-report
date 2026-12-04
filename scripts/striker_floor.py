@@ -115,6 +115,7 @@ def main() -> None:
         finished = torch.zeros(count, dtype=torch.bool, device=device)
         columns: dict[str, torch.Tensor] = {}
         zeros = lambda dtype=torch.float32: torch.zeros(count, NUM_ROBOTS, device=device, dtype=dtype)  # noqa: E731
+        acc_joint = torch.zeros(count, NUM_ROBOTS, 12, device=device)
         acc = {key: zeros() for key in ("ticks", "floor", "tilt", *groups, "touchdowns", "getups", "td_mate", "td_opp",
                                         "td_none", "base_height")}
         first_down = torch.full((count, NUM_ROBOTS), -1.0, device=device)
@@ -150,6 +151,7 @@ def main() -> None:
                 down = floor & ~previous
                 getup = ~floor & previous
                 acc["ticks"] += live
+                acc_joint += live[..., None] * observation[..., 12:24]
                 acc["floor"] += live * floor
                 acc["tilt"] += live * tilt
                 for key, index in groups.items():
@@ -177,7 +179,7 @@ def main() -> None:
                 previous[slots] = False
                 last_mate[slots] = -10_000
                 last_opp[slots] = -10_000
-        return columns, {"acc": acc, "first_down": first_down}
+        return columns, {"acc": acc, "first_down": first_down, "joint": acc_joint}
 
     def per_robot(diag: dict, rows: torch.Tensor) -> list[dict]:
         acc = {key: value[rows].double() for key, value in diag["acc"].items()}
@@ -198,6 +200,7 @@ def main() -> None:
                 "touchdowns_after_teammate_contact": float(acc["td_mate"][:, robot].sum()) / downs if downs else None,
                 "touchdowns_after_opponent_contact": float(acc["td_opp"][:, robot].sum()) / downs if downs else None,
                 "touchdowns_without_contact": float(acc["td_none"][:, robot].sum()) / downs if downs else None,
+                "mean_joint_offset": (diag["joint"][rows, robot].double().sum(dim=0) / ticks).tolist(),
             }
             out.append(entry)
         return out
@@ -207,8 +210,17 @@ def main() -> None:
     if args.save_dir is not None:
         args.save_dir.mkdir(parents=True, exist_ok=True)
     std = torch.load(args.striker, map_location="cpu", weights_only=True)["model_state_dict"].get("std")
+    offsets = None
+    if "lift" in args.edits:
+        # The unedited striker's mean joint offsets from the standing pose,
+        # among standing robots, pooled over both strikers and every start.
+        _, measured = play(parked, TeamPolicy(striker, striker_inputs), 1)
+        ticks = measured["acc"]["ticks"][:, 2:].sum()
+        offsets = (measured["joint"][:, 2:].sum(dim=(0, 1)) / ticks).tolist()
+        output["joint_offsets"] = dict(zip(joint_names, offsets))
+        print(f"[striker] mean joint offsets {[round(v, 3) for v in offsets]}", flush=True)
     for spec in args.edits.split(";"):
-        actor = apply_edits(striker, spec, joint_names=joint_names).to(device).eval()
+        actor = apply_edits(striker, spec, joint_names=joint_names, joint_offsets=offsets).to(device).eval()
         if args.save_dir is not None:
             safe = re.sub(r"[^A-Za-z0-9.=_-]+", "_", spec)
             save_actor(actor, str(args.save_dir / f"striker_{safe}.pt"), std=std, note=f"{args.striker} edited: {spec}")

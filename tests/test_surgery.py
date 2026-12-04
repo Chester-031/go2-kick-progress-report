@@ -86,6 +86,19 @@ class SurgeryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             surgery.joint_mask("tail")
 
+    def test_lift_shifts_the_joint_positions_it_reads(self) -> None:
+        actor, x = mlp(), observations()
+        offsets = [0.1 * (joint + 1) for joint in range(12)]
+        lifted = surgery.apply_edits(actor, "lift=0.5@calf", joint_offsets=offsets)
+        y = x.clone()
+        for joint, name in enumerate(surgery.GO2_JOINT_NAMES):
+            if "_calf" in name:
+                y[:, surgery.JOINT_POSITION_COLUMNS.start + joint] += 0.5 * offsets[joint]
+        with torch.no_grad():
+            torch.testing.assert_close(lifted(x), actor(y), atol=1e-5, rtol=0)
+        with self.assertRaises(ValueError):
+            surgery.apply_edits(actor, "lift=0.5")
+
     def test_edits_chain_and_save_as_a_frozen_actor(self) -> None:
         from robot_soccer.team_train import frozen_actor
 

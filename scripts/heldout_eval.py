@@ -54,6 +54,12 @@ def main() -> None:
     parser.add_argument("--blue", type=Path, required=True, help="frozen opponent checkpoint (mean action)")
     parser.add_argument("--red-modes", default="sampled,mean", help="comma list of sampled, mean")
     parser.add_argument(
+        "--blue-mode",
+        choices=("mean", "match", "sampled"),
+        default="mean",
+        help="blue action mode: mean (frozen reference default), match (same as red mode), or sampled",
+    )
+    parser.add_argument(
         "--conditions",
         default="d0.25,d0.5,d1,field",
         help="comma list of dX (fixed difficulty X), field, and defX (defense: the defenders X m from their block "
@@ -109,9 +115,11 @@ def main() -> None:
     )
     env = TeamSoccerEnv(scene=scene, reset_sampler=sampler, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))
     blue_actor, blue_inputs = frozen_actor(args.blue, args.device)
-    blue = TeamPolicy(blue_actor, blue_inputs)
+    blue_std = checkpoint_std(args.blue, args.device) if args.blue_mode != "mean" else None
     output: dict = {
         "blue": str(args.blue),
+        "blue_mode": args.blue_mode,
+        "blue_action_std_mean": float(blue_std.mean()) if blue_std is not None else None,
         "control": args.control,
         "conditions": conditions,
         "starts_per_condition": args.starts,
@@ -130,6 +138,18 @@ def main() -> None:
         for mode in modes:
             generator = torch.Generator(device=env.device).manual_seed(args.action_seed)
             red = TeamPolicy(actor, inputs, std=std if mode == "sampled" else None, generator=generator)
+            blue_mode_now = "sampled" if (args.blue_mode == "sampled" or (args.blue_mode == "match" and mode == "sampled")) else "mean"
+            blue_generator = (
+                torch.Generator(device=env.device).manual_seed(args.action_seed + 1)
+                if blue_mode_now == "sampled"
+                else None
+            )
+            blue = TeamPolicy(
+                blue_actor,
+                blue_inputs,
+                std=blue_std if blue_mode_now == "sampled" else None,
+                generator=blue_generator,
+            )
             started = time.monotonic()
             records = play(env, sampler, red, blue, red_ticks=TICK_HZ // red_hz)
             results = {
@@ -142,7 +162,7 @@ def main() -> None:
                 f" score {value['all']['score']:.3f}"
                 for condition, value in results.items()
             )
-            print(f"[heldout] {path} red={mode} ({time.monotonic() - started:.0f} s)  {line}", flush=True)
+            print(f"[heldout] {path} red={mode} blue={blue_mode_now} ({time.monotonic() - started:.0f} s)  {line}", flush=True)
         output["checkpoints"][str(path)] = entry
         args.out.write_bytes((json.dumps(output, indent=2) + "\n").encode("utf-8"))
     print(f"[heldout] wrote {args.out}", flush=True)

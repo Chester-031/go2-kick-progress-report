@@ -66,17 +66,13 @@ def main() -> None:
     args = parser.parse_args()
     app = AppLauncher(args).app
 
-    import copy
-
     import numpy as np
     import torch
     from isaaclab.envs import ManagerBasedRLEnv
-    from rsl_rl.runners import OnPolicyRunner
-    from tensordict import TensorDict
 
-    from robot_soccer.config import DIRECT_JOINT_TRAINING
-    from robot_soccer.runtime import policy_module, runner_config
+    from robot_soccer.heldout import TeamPolicy, checkpoint_std
     from robot_soccer.shaping import PotentialShaping, ShapingWeights
+    from robot_soccer.team_train import frozen_actor
     from robot_soccer.config import POLICY_OBSERVATION_DIM
     from robot_soccer.team_adr import PARAMETERS, RED, ROBOT_TEAM, TeamADR
     from robot_soccer.team_env import (
@@ -102,30 +98,15 @@ def main() -> None:
         cfg=team_soccer_env_cfg(control=args.control, num_envs=args.num_envs, seed=args.seed, device=args.device)
     )
     env = TeamSoccerEnv(scene=scene, reset_sampler=adr, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))
-    rows = args.num_envs * 2
-
-    def pack(value: torch.Tensor) -> TensorDict:
-        return TensorDict({"policy": value.reshape(rows, -1)}, batch_size=[rows], device=env.device)
-
-    class TeamView:
-        num_actions = 12
-        num_envs = rows
-        device = env.device
-
-        def get_observations(self) -> TensorDict:
-            return pack(env.observation[:, :2])
-
-    runner = OnPolicyRunner(
-        TeamView(),
-        runner_config(settings=DIRECT_JOINT_TRAINING, device=args.device, iterations=1, num_steps=24),
-        log_dir=None,
-        device=args.device,
-    )
-    red = policy_module(runner)
-    blue = copy.deepcopy(red)
-    for policy, path in ((red, args.red), (blue, args.blue or args.red)):
-        policy.load_state_dict(torch.load(path, map_location=env.device, weights_only=True)["model_state_dict"])
-        policy.eval()
+    red_actor, red_inputs = frozen_actor(args.red, args.device)
+    red_std = checkpoint_std(args.red, args.device) if args.sample_actions else None
+    red_gen = torch.Generator(device=env.device).manual_seed(args.seed) if args.sample_actions else None
+    red = TeamPolicy(red_actor, red_inputs, std=red_std, generator=red_gen)
+    blue_path = args.blue or args.red
+    blue_actor, blue_inputs = frozen_actor(blue_path, args.device)
+    blue_std = checkpoint_std(blue_path, args.device) if args.sample_actions else None
+    blue_gen = torch.Generator(device=env.device).manual_seed(args.seed + 1) if args.sample_actions else None
+    blue = TeamPolicy(blue_actor, blue_inputs, std=blue_std, generator=blue_gen)
     origins = env.origins
     robot_team = torch.tensor(ROBOT_TEAM, device=env.device)
     # The 2v2 observation ends with 2 + 2 features of the other opponent.
@@ -164,13 +145,8 @@ def main() -> None:
                 hidden[..., SINGLE_ROBOT_OPPONENT_COLUMNS] = True
                 hidden[..., other_opponent_columns] = True
                 observation[hidden & defending[..., None]] = 0.0
-            red_act = red.act if args.sample_actions else red.act_inference
-            blue_act = blue.act if args.sample_actions else blue.act_inference
             action = torch.cat(
-                (
-                    red_act(pack(observation[:, :2])).reshape(args.num_envs, 2, 12),
-                    blue_act(pack(observation[:, 2:])).reshape(args.num_envs, 2, 12),
-                ),
+                (red(observation[:, :2]), blue(observation[:, 2:])),
                 dim=1,
             )
             if args.defenders == "parked":

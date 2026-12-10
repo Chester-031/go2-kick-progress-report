@@ -168,6 +168,19 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--snapshot-interval", type=int, default=50, help="iterations between lagged snapshots")
     parser.add_argument("--eval-window", type=int, default=400, help="evaluation matches in the rolling score")
     parser.add_argument(
+        "--opponent-pool",
+        type=Path,
+        nargs="+",
+        default=None,
+        help="frozen peer 2v2 checkpoints mixed into versus-best blue slots (sampled actions)",
+    )
+    parser.add_argument(
+        "--opponent-pool-share",
+        type=float,
+        default=0.5,
+        help="fraction of versus-best envs assigned to --opponent-pool (default 0.5)",
+    )
+    parser.add_argument(
         "--gpu-heartbeat",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -357,7 +370,7 @@ def run(args: argparse.Namespace) -> int:
     from .regularized_ppo import RegularizedPPO, magnet_coefficient
     from .runtime import policy_module, prepare_output_directory, runner_config
     from .shaping import PotentialShaping, ShapingWeights
-    from .team_adr import EVAL, TeamADR
+    from .team_adr import EVAL, MATCH, TeamADR
     from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TICK_HZ, TeamSoccerEnv
     from .team_env_cfg import team_soccer_env_cfg
 
@@ -425,6 +438,16 @@ def run(args: argparse.Namespace) -> int:
     device = env.device
     best_rows = slice(selfplay, selfplay + versus)
     eval_rows = slice(selfplay + versus, num_envs)
+    pool_paths: list[Path] = list(args.opponent_pool) if args.opponent_pool else []
+    if pool_paths:
+        if not (0.0 < args.opponent_pool_share < 1.0):
+            raise ValueError("--opponent-pool-share must be strictly between 0 and 1")
+        pool_envs = max(len(pool_paths), min(versus - 1, int(round(versus * args.opponent_pool_share))))
+        best_only = versus - pool_envs
+    else:
+        pool_envs = 0
+        best_only = versus
+    best_only_rows = slice(selfplay, selfplay + best_only)
 
     def learner(value: torch.Tensor) -> torch.Tensor:
         """Rows the learning policy plays: every robot of the self-play
@@ -504,6 +527,17 @@ def run(args: argparse.Namespace) -> int:
         best.load_state_dict(policy.state_dict())
         snapshots = {0: acting_state()}
     lagged.load_state_dict(snapshots[adr.eval_opponent], strict=False)
+    pool_slices: list[tuple[Any, slice]] = []
+    if pool_paths:
+        base_size, rem = divmod(pool_envs, len(pool_paths))
+        cursor = selfplay + best_only
+        for idx, ppath in enumerate(pool_paths):
+            width = base_size + (1 if idx < rem else 0)
+            peer = copy.deepcopy(policy)
+            peer.load_state_dict(torch.load(ppath, map_location=device, weights_only=True)["model_state_dict"])
+            peer.eval()
+            pool_slices.append((peer, slice(cursor, cursor + width)))
+            cursor += width
     best.eval()
     lagged.eval()
     policy.train()
@@ -524,6 +558,9 @@ def run(args: argparse.Namespace) -> int:
             "ppo_settings": dataclasses.asdict(settings),
             "selfplay_envs": selfplay,
             "versus_best_envs": versus,
+            "best_only_envs": best_only,
+            "opponent_pool_envs": pool_envs,
+            "opponent_pool": [str(p) for p in pool_paths],
             "eval_envs": eval_envs,
             "control": args.control,
             "policy_hz": args.policy_hz,
@@ -582,7 +619,11 @@ def run(args: argparse.Namespace) -> int:
                     action[:selfplay] = learner_action[: 4 * selfplay].reshape(selfplay, 4, 12)
                     action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + eval_envs, 2, 12)
                     with timing.section("act.blue"):
-                        action[best_rows, 2:] = best.act(blue(env.observation, best_rows)).reshape(versus, 2, 12)
+                        action[best_only_rows, 2:] = best.act(blue(env.observation, best_only_rows)).reshape(best_only, 2, 12)
+                        for peer, peer_rows in pool_slices:
+                            action[peer_rows, 2:] = peer.act(blue(env.observation, peer_rows)).reshape(
+                                peer_rows.stop - peer_rows.start, 2, 12
+                            )
                     if frozen is None:
                         action[eval_rows, 2:] = lagged.act(blue(env.observation, eval_rows)).reshape(eval_envs, 2, 12)
                     _env_section = timing.section("env.step_held")
@@ -604,7 +645,12 @@ def run(args: argparse.Namespace) -> int:
                         for episodes in records:
                             batches.append(episodes)
                             adr.record(episodes)
-                            gate.record(episodes)
+                            if pool_slices and "env_id" in episodes:
+                                keep = episodes["env_id"] < (selfplay + best_only)
+                                if bool(keep.any()):
+                                    gate.record({k: v[keep] for k, v in episodes.items()})
+                            else:
+                                gate.record(episodes)
                             evaluation.record(episodes)
             rollout_seconds = time.perf_counter() - started
             # A PhysX failure (out of GPU memory: "Scene state is corrupted")
@@ -653,6 +699,17 @@ def run(args: argparse.Namespace) -> int:
                 "summary": summarize(episodes_all, env.step_dt),
                 "adr": adr.take_period_metrics(),
                 "gate": gate.take_period_metrics(),
+                **(
+                    {
+                        "pool_match_score": float(
+                            (0.5 + 0.5 * episodes_all["red_goal"][pm].float() - 0.5 * episodes_all["blue_goal"][pm].float()).mean()
+                        )
+                        if bool((pm := (episodes_all["env_id"] >= selfplay + best_only) & (episodes_all["env_id"] < selfplay + versus) & (episodes_all["kind"] == MATCH)).any())
+                        else None
+                    }
+                    if pool_slices and episodes_all and "env_id" in episodes_all
+                    else {}
+                ),
                 "eval": evaluation.take_period_metrics(),
                 "promoted": promoted,
                 "losses": {name: float(value) for name, value in losses.items()},

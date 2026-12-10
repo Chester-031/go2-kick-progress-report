@@ -641,6 +641,7 @@ class TeamSoccerEnv:
                 }
                 with timing.section("env.episodes_cpu"):
                     episodes = rows_to_cpu(columns, done_ids)
+                    episodes["env_id"] = done_ids.detach().cpu()
                 with timing.section("env.reset"):
                     self._reset_idx(done_ids, pending)
         except BaseException:

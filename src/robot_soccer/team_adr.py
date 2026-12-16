@@ -431,6 +431,8 @@ class TeamADR:
         self.low_threshold = float(low_threshold)
         self.high_threshold = float(high_threshold)
         self.generator = torch.Generator().manual_seed(int(seed))
+        # Optional color permutation set once per slot. Does not advance the ADR RNG.
+        self.swap_slots = None
         # Which best policy versus-best episodes start against, and the id
         # of the reference evaluation episodes start against (both set by
         # the trainer).
@@ -686,6 +688,14 @@ class TeamADR:
             values[rows] = float("nan")
             advantaged[rows] = -1
             lead[rows] = -1
+        if self.swap_slots is not None:
+            flip = self.swap_slots[ids]
+            robot[flip] = robot[flip][:, [2, 3, 0, 1]]
+            yaw[flip] = yaw[flip][:, [2, 3, 0, 1]]
+            red_side[flip] *= -1
+            tagged = flip & (advantaged >= 0)
+            advantaged[tagged] = 1 - advantaged[tagged]
+            lead[tagged] = (lead[tagged] + 2) % 4
         knob[(kind != PROBE) & ~defense_probe] = -1
         edge[(kind != PROBE) & ~defense_probe] = -1
         revision[(kind != PROBE) & ~defense_probe] = -1
@@ -741,7 +751,7 @@ class TeamADR:
         current = ((kind == PROBE) & (episodes["opponent"] == self.opponent_generation)) | (
             (kind == SELFPLAY) & (episodes["probe_knob"] == DEFENSE)
         )
-        success_column = torch.where(episodes["probe_knob"] == DEFENSE, ~attack_scored, episodes["red_goal"])
+        success_column = torch.where(episodes["probe_knob"] == DEFENSE, ~attack_scored, attack_scored)
         revision_column = episodes.get("probe_revision")
         revisions = (
             [None] * int(current.sum()) if revision_column is None else revision_column[current].tolist()

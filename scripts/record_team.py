@@ -95,7 +95,14 @@ def main() -> None:
         for parameter, (low, high) in zip(PARAMETERS, saved_ranges):
             adr.set_range(parameter.name, low, high)
     scene = ManagerBasedRLEnv(
-        cfg=team_soccer_env_cfg(control=args.control, num_envs=args.num_envs, seed=args.seed, device=args.device)
+        cfg=team_soccer_env_cfg(
+            control=args.control,
+            num_envs=args.num_envs,
+            seed=args.seed,
+            device=args.device,
+            full_sensors=True,
+            simplify_colliders=False,
+        )
     )
     env = TeamSoccerEnv(scene=scene, reset_sampler=adr, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))
     red_actor, red_inputs = frozen_actor(args.red, args.device)

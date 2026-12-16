@@ -520,6 +520,7 @@ class TeamSoccerEnv:
             dim=1,
         )
         observation = torch.cat((single, extra), dim=1).reshape(n, NUM_ROBOTS, TEAM_OBSERVATION_DIM)
+        self.preclip = observation
         self._observation_clips += (observation.abs() > OBSERVATION_LIMIT).any(dim=2).sum()
         return observation.clamp(-OBSERVATION_LIMIT, OBSERVATION_LIMIT)
 

@@ -374,6 +374,31 @@ def match_starts(count: int, generator: torch.Generator) -> tuple[torch.Tensor, 
     return robot, yaw, ball, side
 
 
+
+def loose_starts(count: int, generator: torch.Generator):
+    """Both teams exchangeable. Half of balls along the sides, half along end boards."""
+    side = torch.randint(2, (count,), generator=generator).bool()
+    signs = torch.randint(2, (count, 2), generator=generator) * 2 - 1
+    x = torch.where(side, _uniform((count,), 0., 3.5, generator), _uniform((count,), 3.62, 3.97, generator))
+    y = torch.where(side, _uniform((count,), 2., 2.15, generator), _uniform((count,), .65, 2.1, generator))
+    ball = torch.stack([x, y], 1) * signs
+    limit = torch.tensor(ROBOT_FIELD_LIMIT_XY, dtype=torch.float64)
+    robot = torch.empty((count, 4, 2), dtype=torch.float64)
+    rows = torch.arange(count)
+    for _ in range(64):
+        r = _uniform((len(rows), 4, 2), -limit, limit, generator)
+        b = ball[rows]
+        fits = start_is_legal(r, b) & (torch.linalg.vector_norm(r - b[:, None], dim=-1).amin(1) >= .80001)
+        robot[rows] = r
+        rows = rows[~fits]
+        if rows.numel() == 0:
+            break
+    if rows.numel():
+        raise RuntimeError("no valid loose-ball placement")
+    yaw = _uniform((count, 4), -math.pi, math.pi, generator)
+    return robot, yaw, ball, torch.randint(2, (count,), generator=generator) * 2 - 1
+
+
 class TeamADR:
     """The knob ranges, how starts sample them, and how probe results move
     them.  Call it with the env ids being reset to get a ``TeamStart``;
@@ -431,6 +456,10 @@ class TeamADR:
         self.low_threshold = float(low_threshold)
         self.high_threshold = float(high_threshold)
         self.generator = torch.Generator().manual_seed(int(seed))
+        # Optional color permutation set once per slot. Does not advance the ADR RNG.
+        self.swap_slots = None
+        self.wall_slots = None
+        self.wall_resets = 0
         # Which best policy versus-best episodes start against, and the id
         # of the reference evaluation episodes start against (both set by
         # the trainer).
@@ -541,6 +570,12 @@ class TeamADR:
             if float(self._ranges[index, UPPER]) < until:
                 break
             self.lead_stage += 1
+
+    def enable_wall(self, seed: int) -> None:
+        assert self.first_eval_env == 3072
+        self.wall_gen = torch.Generator().manual_seed(seed + 20261215)
+        self.wall_slots = torch.zeros(4096, dtype=torch.bool)
+        self.wall_slots[3072 + torch.randperm(1024, generator=self.wall_gen)[:512]] = True
 
     def __call__(self, env_ids: torch.Tensor) -> TeamStart:
         """Starts for new episodes in ``env_ids``, in that order."""
@@ -686,6 +721,24 @@ class TeamADR:
             values[rows] = float("nan")
             advantaged[rows] = -1
             lead[rows] = -1
+        if self.wall_slots is not None:
+            rows = torch.nonzero(self.wall_slots[ids]).flatten()
+            if rows.numel():
+                assert (kind[rows] == EVAL).all()
+                robot[rows], yaw[rows], ball[rows], red_side[rows] = loose_starts(len(rows), self.wall_gen)
+                values[rows] = float("nan")
+                advantaged[rows] = -1
+                lead[rows] = -1
+                difficulty[rows] = -2.
+                self.wall_resets += len(rows)
+        if self.swap_slots is not None:
+            flip = self.swap_slots[ids]
+            robot[flip] = robot[flip][:, [2, 3, 0, 1]]
+            yaw[flip] = yaw[flip][:, [2, 3, 0, 1]]
+            red_side[flip] *= -1
+            tagged = flip & (advantaged >= 0)
+            advantaged[tagged] = 1 - advantaged[tagged]
+            lead[tagged] = (lead[tagged] + 2) % 4
         knob[(kind != PROBE) & ~defense_probe] = -1
         edge[(kind != PROBE) & ~defense_probe] = -1
         revision[(kind != PROBE) & ~defense_probe] = -1
@@ -741,7 +794,7 @@ class TeamADR:
         current = ((kind == PROBE) & (episodes["opponent"] == self.opponent_generation)) | (
             (kind == SELFPLAY) & (episodes["probe_knob"] == DEFENSE)
         )
-        success_column = torch.where(episodes["probe_knob"] == DEFENSE, ~attack_scored, episodes["red_goal"])
+        success_column = torch.where(episodes["probe_knob"] == DEFENSE, ~attack_scored, attack_scored)
         revision_column = episodes.get("probe_revision")
         revisions = (
             [None] * int(current.sum()) if revision_column is None else revision_column[current].tolist()
@@ -877,6 +930,7 @@ class TeamADR:
             "scoring_attempts": self._attempts.tolist(),
             "scoring_scored": self._scored.tolist(),
             "generator_state": self.generator.get_state(),
+            **({"wall_rng": self.wall_gen.get_state()} if self.wall_slots is not None else {}),
         }
 
     @classmethod
@@ -934,3 +988,5 @@ class TeamADR:
             self._attempts = torch.tensor(state["scoring_attempts"], dtype=torch.float64)
             self._scored = torch.tensor(state["scoring_scored"], dtype=torch.float64)
         self.generator.set_state(state["generator_state"])
+        if "wall_rng" in state and self.wall_slots is not None:
+            self.wall_gen.set_state(state["wall_rng"])

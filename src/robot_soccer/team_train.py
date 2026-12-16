@@ -1,75 +1,11 @@
-"""Train 2v2 soccer from scratch by self-play, with ADR probes and matches
-against the best policy so far, judged by matches against a reference.
-
-Four Go2s per environment (``team_env``; position or velocity joint
-targets, ``--control``), all driven by one shared policy network; each
-robot acts on its own observation.  The environments come in three kinds
-of slot (``team_adr``):
-
-- self-play (the first ``num_envs - num_versus_best_envs - num_eval_envs``):
-  the learning policy plays all four robots from ADR starts, and every
-  robot's transitions train it.  With ``--defense-share`` that share of
-  them, once the policy scores from a ball 2.5 m out, are defense
-  episodes: the attacker starts where it already scores and the defenders
-  near the goal in the shot's path (``team_adr``), so the defenders can
-  stop the goal and the attacker has to beat them;
-- versus-best (the next ``num_versus_best_envs``): the learning policy
-  plays red and a frozen copy of the best policy plays blue, in ADR probes
-  and matches.  When the learner wins enough matches
-  (``league.BestPolicyGate``) it becomes the best policy (saved as
-  ``best_generation_NNNN.pt``): the weights that played the rollout that
-  completed the winning record, before that iteration's PPO update;
-- evaluation (the last ``num_eval_envs``): the learning policy plays red
-  and a reference plays blue, from fixed-difficulty ADR starts (difficulty
-  0.25, 0.5 and 1, either team attacking; the same tasks in every run).
-  Red's score there (``eval`` in the metrics: win 1, draw 0.5, loss 0, per
-  difficulty and as a rolling window) is a practice score, not a held-out
-  one: red's transitions in these slots train PPO like any other (a sixth
-  of the rows at the default slot split), so the learner trains on the
-  opponent and starts it is scored on.  Held-out scores of saved
-  checkpoints come from ``scripts/heldout_eval.py`` (``heldout``).  The
-  reference is the learner's own snapshot from ``--eval-lag-iterations``
-  iterations earlier (the initial random policy until then; snapshots every
-  ``--snapshot-interval`` iterations), or, with ``--eval-checkpoint``, a
-  frozen checkpoint playing its mean action: the hyperparameter-tuning
-  setup, where everything else trains exactly as in a real run.  A
-  single-robot checkpoint (70 inputs) sees the first 70 features of the 2v2
-  observation with its opponent slot zeroed, as in its own training.
-
-The learner and the best policy decide at ``--policy-hz`` (each decision
-held over the 50 Hz ticks up to the next, ``TeamSoccerEnv.step_held``; 50 is
-one tick a decision).  A frozen ``--eval-checkpoint`` always acts every tick,
-the rate it was trained at.  ``--gamma`` and ``--lam`` are given per 50 Hz
-tick and PPO gets them per decision (``gamma ** ticks``), so the horizon stays
-the same number of seconds at every rate.
-
-Only red's transitions train in versus-best and evaluation slots.  Each
-PPO iteration collects ``--steps-per-env`` decisions in every environment,
-feeding finished episodes to ADR and the match records as they finish,
-then runs one PPO update (``regularized_ppo``: RSL-RL 3.1 PPO plus
-Ataraxos' two reverse-KL penalties, toward the data-collection policy and
-toward an annealed magnet that widens the action noise).  The other PPO defaults are the
-Optuna trial-34 settings of the single-robot position policy, without its
-entropy bonus (the magnet term replaces it).
-
-Training starts from random weights; ``--resume`` continues a run
-(weights, optimizer, best policy, evaluation snapshots, ADR and match
-records; write to a new output directory).
-
-Outputs in ``--output-dir``: ``run_info.json``, ``metrics.jsonl`` (one line
-per iteration), checkpoints every ``--checkpoint-interval`` iterations and
-at the end (``--iterations``, or the first iteration to end
-``--max-train-seconds`` after training started), and one best-policy file per generation.
-
-On CUDA, ``--gpu-heartbeat`` (on by default) keeps a tiny kernel running
-beside training (``gpu_heartbeat``), so Torch's low-GPU-utilization policy
-does not cancel runs whose training leaves the GPU idle half the time.
+"""Direct stochastic self-play in all slots. The reset labels still identify
+ordinary ADR, probes/matches and fixed-difficulty starts. Matched retains
+the legacy learner mask by role. Full trains on all four robots.
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
 import dataclasses
 import json
 import math
@@ -95,11 +31,10 @@ DEFAULTS = {
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--variant", choices=("A", "B", "C"), required=True)
     parser.add_argument("--resume", type=Path, help="continue the 2v2 run that wrote this checkpoint")
     parser.add_argument("--control", choices=("position", "velocity"), default="position")
-    parser.add_argument(
-        "--eval-checkpoint", type=Path, help="frozen reference for the evaluation slots (default: the lagged learner)"
-    )
+    parser.add_argument("--rows", choices=("matched", "full"), required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--num-envs", type=int, default=4096)
     parser.add_argument("--num-versus-best-envs", type=int, help="default: a quarter of --num-envs")
@@ -162,30 +97,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--adr-low-threshold", type=float, default=0.2)
     parser.add_argument("--adr-high-threshold", type=float, default=0.4)
     parser.add_argument("--adr-probe-share", type=float, default=0.5, help="share of versus-best episodes that probe")
-    parser.add_argument("--gate-window", type=int, default=400, help="matches the learner is judged on")
-    parser.add_argument("--gate-threshold", type=float, default=0.55, help="mean match score that promotes it")
-    parser.add_argument("--eval-lag-iterations", type=int, default=500, help="how far back the lagged reference is")
-    parser.add_argument("--snapshot-interval", type=int, default=50, help="iterations between lagged snapshots")
-    parser.add_argument("--eval-window", type=int, default=400, help="evaluation matches in the rolling score")
-    parser.add_argument(
-        "--opponent-pool",
-        type=Path,
-        nargs="+",
-        default=None,
-        help="frozen peer 2v2 checkpoints mixed into versus-best blue slots (sampled actions)",
-    )
-    parser.add_argument(
-        "--opponent-pool-share",
-        type=float,
-        default=0.5,
-        help="fraction of versus-best envs assigned to --opponent-pool (default 0.5)",
-    )
-    parser.add_argument(
-        "--gpu-heartbeat",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="keep a tiny kernel running beside training so the GPU never reads idle (gpu_heartbeat)",
-    )
     return parser
 
 
@@ -340,7 +251,9 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
                     if bool(keep.any())
                 }
         if index == PROBE:
-            part["success"] = part["red_goal"]
+            red = episodes["advantaged_team"][rows] == RED
+            part["red_attacks"] = int(red.sum())
+            part["success"] = float(torch.where(red, episodes["red_goal"][rows], episodes["blue_goal"][rows]).float().mean())
         if index == EVAL:
             score = 0.5 + 0.5 * episodes["red_goal"][rows].float() - 0.5 * episodes["blue_goal"][rows].float()
             difficulty = episodes["eval_difficulty"][rows]
@@ -365,13 +278,12 @@ def run(args: argparse.Namespace) -> int:
     from isaaclab.envs import ManagerBasedRLEnv
 
     from . import timing
-    from .config import DIRECT_JOINT_TRAINING, POLICY_OBSERVATION_DIM
-    from .league import BestPolicyGate, MatchRecord
+    from .config import DIRECT_JOINT_TRAINING
     from .regularized_ppo import RegularizedPPO, magnet_coefficient
     from .runtime import policy_module, prepare_output_directory, runner_config
     from .shaping import PotentialShaping, ShapingWeights
-    from .team_adr import EVAL, MATCH, TeamADR
-    from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TICK_HZ, TeamSoccerEnv
+    from .team_adr import TeamADR
+    from .team_env import TEAM_OBSERVATION_DIM, TICK_HZ, TeamSoccerEnv
     from .team_env_cfg import team_soccer_env_cfg
 
     if TICK_HZ % args.policy_hz:
@@ -391,16 +303,11 @@ def run(args: argparse.Namespace) -> int:
     selfplay = num_envs - versus - eval_envs
     if min(versus, selfplay, eval_envs) < 1:
         raise ValueError("every kind of slot needs at least one environment")
-    if args.eval_lag_iterations % args.snapshot_interval:
-        raise ValueError("--eval-lag-iterations must be a multiple of --snapshot-interval")
-    learner_rows = 4 * selfplay + 2 * (versus + eval_envs)
+    full = args.rows == "full"
+    learner_rows = 4 * num_envs if full else 4 * selfplay + 2 * (versus + eval_envs)
     if learner_rows % settings.num_mini_batches:
         raise ValueError("learner rows must divide into the mini-batches")
     output = prepare_output_directory(args.output_dir)
-    from .gpu_heartbeat import start_if_wanted
-
-    heartbeat = start_if_wanted(args.gpu_heartbeat, args.device)
-
     adr = TeamADR(
         num_envs=num_envs,
         num_versus_best_envs=versus,
@@ -413,14 +320,29 @@ def run(args: argparse.Namespace) -> int:
         high_threshold=args.adr_high_threshold,
         seed=args.seed,
     )
-    gate = BestPolicyGate(window=args.gate_window, threshold=args.gate_threshold)
-    evaluation = MatchRecord(kind=EVAL, window=args.eval_window, current_opponent_only=False)
+    # Swap colors in a seeded half of the probe/match slots. Preserve
+    # the physical start, side of attack and PPO row selection by role.
+    adr.swap_slots = torch.zeros(num_envs, dtype=torch.bool)
+    perm = torch.randperm(versus, generator=torch.Generator().manual_seed(args.seed + 171))
+    adr.swap_slots[selfplay + perm[:versus // 2]] = True
     resumed: Mapping[str, Any] | None = None
     if args.resume is not None:
         resumed = torch.load(args.resume, map_location="cpu", weights_only=True)
+        assert resumed["rows"] == "matched" and resumed["seed"] == args.seed
+        assert (resumed["iter"] == 4000 and "variant" not in resumed) or (
+            resumed["iter"] > 4000 and resumed["variant"] == args.variant
+        )
+        if args.variant == "C":
+            adr.enable_wall(args.seed)
+            assert ("wall_rng" in resumed["adr_state"]) == (resumed["iter"] > 4000)
         adr.load_state_dict(resumed["adr_state"])
-        gate.load_state_dict(resumed["gate_state"])
-        evaluation.load_state_dict(resumed["eval_state"])
+        if "rows" not in resumed:
+            # Preserve ranges and revisions. Do not score probes partly against old opponents.
+            adr.new_opponent(0)
+            adr.eval_opponent = 0
+        else:
+            assert resumed["rows"] == args.rows and resumed["seed"] == args.seed
+    assert resumed is not None and 4000 < args.iterations <= 12000
     first_iteration = 1 if resumed is None else int(resumed["iter"]) + 1
 
     scene = ManagerBasedRLEnv(
@@ -436,45 +358,15 @@ def run(args: argparse.Namespace) -> int:
         robot_contact_doubling_seconds=args.robot_contact_doubling_seconds,
     )
     device = env.device
-    best_rows = slice(selfplay, selfplay + versus)
-    eval_rows = slice(selfplay + versus, num_envs)
-    pool_paths: list[Path] = list(args.opponent_pool) if args.opponent_pool else []
-    if pool_paths:
-        if not (0.0 < args.opponent_pool_share < 1.0):
-            raise ValueError("--opponent-pool-share must be strictly between 0 and 1")
-        pool_envs = max(len(pool_paths), min(versus - 1, int(round(versus * args.opponent_pool_share))))
-        best_only = versus - pool_envs
-    else:
-        pool_envs = 0
-        best_only = versus
-    best_only_rows = slice(selfplay, selfplay + best_only)
+    ids = torch.arange(num_envs * 4).view(num_envs, 4)
+    ids[adr.swap_slots] = ids[adr.swap_slots][:, [2, 3, 0, 1]]
+    train_ids = torch.cat((ids[:selfplay].flatten(), ids[selfplay:, :2].flatten())).to(device)
+    rest_ids = ids[selfplay:, 2:].flatten().to(device)
+    assert torch.cat((train_ids, rest_ids)).unique().numel() == num_envs * 4
 
     def learner(value: torch.Tensor) -> torch.Tensor:
-        """Rows the learning policy plays: every robot of the self-play
-        environments, then red in the versus-best and evaluation environments."""
-
-        tail = value.shape[2:]
-        return torch.cat((value[:selfplay].reshape(-1, *tail), value[selfplay:, :2].reshape(-1, *tail)))
-
-    def blue(value: torch.Tensor, rows: slice) -> TensorDict:
-        observation = value[rows, 2:].reshape(-1, *value.shape[2:])
-        return TensorDict({"policy": observation}, batch_size=[observation.shape[0]], device=device)
-
-    frozen = None
-    if args.eval_checkpoint is not None:
-        frozen, frozen_inputs = frozen_actor(args.eval_checkpoint, args.device)
-        if frozen_inputs not in (POLICY_OBSERVATION_DIM, TEAM_OBSERVATION_DIM):
-            raise ValueError(f"evaluation checkpoint reads {frozen_inputs} features")
-
-    def frozen_every_tick(action: torch.Tensor, value: torch.Tensor) -> None:
-        """Blue's actions in the evaluation slots against a frozen checkpoint:
-        its mean action, every tick (``step_held``)."""
-
-        observation = value[eval_rows, 2:, :frozen_inputs].reshape(-1, frozen_inputs)
-        if frozen_inputs == POLICY_OBSERVATION_DIM:
-            observation = observation.clone()
-            observation[:, SINGLE_ROBOT_OPPONENT_COLUMNS] = 0.0
-        action[eval_rows, 2:] = frozen(observation).reshape(eval_envs, 2, 12)
+        flat = value.flatten(0, 1)
+        return flat if full else flat.index_select(0, train_ids)
 
     class LearnerView:
         """What the RSL-RL runner sees: the learner's rows."""
@@ -504,64 +396,23 @@ def run(args: argparse.Namespace) -> int:
     algorithm = RegularizedPPO.adopt(runner.alg, past_kl_coef=args.past_kl_coef, magnet_std=args.magnet_std)
     policy = policy_module(runner)
     optimizer = algorithm.optimizer
-    best = copy.deepcopy(policy)
-    lagged = copy.deepcopy(policy)
-
-    def acting_state() -> dict[str, torch.Tensor]:
-        """What a frozen opponent needs to act: the actor and its noise."""
-
-        return {
-            name: value.detach().cpu().clone()
-            for name, value in policy.state_dict().items()
-            if name.startswith("actor.") or name == "std"
-        }
-
-    # Lagged snapshots by iteration, oldest first; the oldest is the reference.
-    snapshots: dict[int, dict[str, torch.Tensor]]
     if resumed is not None:
         policy.load_state_dict(resumed["model_state_dict"])
         optimizer.load_state_dict(resumed["optimizer_state_dict"])
-        best.load_state_dict(resumed["best_state_dict"])
-        snapshots = {int(key): value for key, value in resumed["eval_snapshots"].items()}
-    else:
-        best.load_state_dict(policy.state_dict())
-        snapshots = {0: acting_state()}
-    lagged.load_state_dict(snapshots[adr.eval_opponent], strict=False)
-    pool_slices: list[tuple[Any, slice]] = []
-    if pool_paths:
-        base_size, rem = divmod(pool_envs, len(pool_paths))
-        cursor = selfplay + best_only
-        for idx, ppath in enumerate(pool_paths):
-            width = base_size + (1 if idx < rem else 0)
-            peer = copy.deepcopy(policy)
-            peer.load_state_dict(torch.load(ppath, map_location=device, weights_only=True)["model_state_dict"])
-            peer.eval()
-            pool_slices.append((peer, slice(cursor, cursor + width)))
-            cursor += width
-    best.eval()
-    lagged.eval()
     policy.train()
-
-    def save_best(generation: int) -> None:
-        torch.save(
-            {"model_state_dict": best.state_dict(), "generation": generation},
-            output / f"best_generation_{generation:04d}.pt",
-        )
-
-    if resumed is None:
-        save_best(gate.generation)
+    assert not policy.state_dependent_std and policy.noise_std_type == "scalar"
     _write_json(
         output / "run_info.json",
         {
             "arguments": {name: str(value) for name, value in vars(args).items()},
             "first_iteration": first_iteration,
             "ppo_settings": dataclasses.asdict(settings),
-            "selfplay_envs": selfplay,
-            "versus_best_envs": versus,
-            "best_only_envs": best_only,
-            "opponent_pool_envs": pool_envs,
-            "opponent_pool": [str(p) for p in pool_paths],
-            "eval_envs": eval_envs,
+            "selfplay_envs": num_envs,
+            "ordinary_adr_envs": selfplay,
+            "probe_match_envs": versus,
+            "fixed_difficulty_envs": eval_envs,
+            "opponent_pool_envs": 0,
+            "opponent_pool": [],
             "control": args.control,
             "policy_hz": args.policy_hz,
             "ticks_per_decision": ticks,
@@ -571,14 +422,10 @@ def run(args: argparse.Namespace) -> int:
             "floor_contact_penalty_per_second": args.floor_contact_penalty_per_second,
             "robot_contact_penalty_per_second": args.robot_contact_penalty_per_second,
             "robot_contact_doubling_seconds": args.robot_contact_doubling_seconds,
-            "eval_reference": (
-                f"learner {args.eval_lag_iterations} iterations earlier"
-                if frozen is None
-                else f"frozen {args.eval_checkpoint}"
-            ),
+            "eval_reference": "current policy (practice only)",
             "learner_rows": learner_rows,
             "observation_dim": TEAM_OBSERVATION_DIM,
-            "gpu_heartbeat": heartbeat is not None,
+            "gpu_heartbeat": False,
         },
     )
     metrics_file = (output / "metrics.jsonl").open("a", encoding="utf-8", newline="\n")
@@ -590,12 +437,11 @@ def run(args: argparse.Namespace) -> int:
             {
                 "model_state_dict": policy.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
-                "best_state_dict": best.state_dict(),
-                "eval_snapshots": snapshots,
+                "rows": args.rows,
+                "seed": args.seed,
                 "iter": iteration,
+                "variant": args.variant,
                 "adr_state": adr.state_dict(),
-                "gate_state": gate.state_dict(),
-                "eval_state": evaluation.state_dict(),
                 "infos": {"observation_dim": TEAM_OBSERVATION_DIM},
             },
             temporary,
@@ -608,6 +454,8 @@ def run(args: argparse.Namespace) -> int:
     training_started = time.monotonic()
     try:
         for iteration in range(first_iteration, args.iterations + 1):
+            if args.variant == "B":
+                algorithm.magnet_std = 1.0 - 0.5 * (iteration - 4000) / 8000
             algorithm.magnet_coef = magnet_coefficient(iteration, args.magnet_kl_base, args.magnet_kl_power)
             batches: list[dict[str, torch.Tensor]] = []
             started = time.perf_counter()
@@ -615,24 +463,24 @@ def run(args: argparse.Namespace) -> int:
                 for _ in range(args.steps_per_env):
                     with timing.section("act.learner"):
                         learner_action = algorithm.act(observation)
-                    action = torch.empty(num_envs, 4, 12, device=device)
-                    action[:selfplay] = learner_action[: 4 * selfplay].reshape(selfplay, 4, 12)
-                    action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + eval_envs, 2, 12)
-                    with timing.section("act.blue"):
-                        action[best_only_rows, 2:] = best.act(blue(env.observation, best_only_rows)).reshape(best_only, 2, 12)
-                        for peer, peer_rows in pool_slices:
-                            action[peer_rows, 2:] = peer.act(blue(env.observation, peer_rows)).reshape(
-                                peer_rows.stop - peer_rows.start, 2, 12
-                            )
-                    if frozen is None:
-                        action[eval_rows, 2:] = lagged.act(blue(env.observation, eval_rows)).reshape(eval_envs, 2, 12)
+                    if full:
+                        action = learner_action.view(num_envs, 4, 12)
+                    else:
+                        # Query the same actor without changing the PPO distribution cache.
+                        other = env.observation.flatten(0, 1).index_select(0, rest_ids)
+                        mean = policy.act_inference(TensorDict({"policy": other}, batch_size=[len(other)], device=device))
+                        sampled = mean + torch.randn_like(mean) * policy.std
+                        flat_action = torch.empty(num_envs * 4, 12, device=device)
+                        flat_action.index_copy_(0, train_ids, learner_action)
+                        flat_action.index_copy_(0, rest_ids, sampled)
+                        action = flat_action.view(num_envs, 4, 12)
                     _env_section = timing.section("env.step_held")
                     _env_section.__enter__()
                     next_observation, reward, done, records = env.step_held(
                         action,
                         ticks=ticks,
                         tick_gamma=args.gamma,
-                        every_tick=None if frozen is None else frozen_every_tick,
+                        every_tick=None,
                     )
                     _env_section.__exit__(None, None, None)
                     observation = TensorDict(
@@ -645,13 +493,6 @@ def run(args: argparse.Namespace) -> int:
                         for episodes in records:
                             batches.append(episodes)
                             adr.record(episodes)
-                            if pool_slices and "env_id" in episodes:
-                                keep = episodes["env_id"] < (selfplay + best_only)
-                                if bool(keep.any()):
-                                    gate.record({k: v[keep] for k, v in episodes.items()})
-                            else:
-                                gate.record(episodes)
-                            evaluation.record(episodes)
             rollout_seconds = time.perf_counter() - started
             # A PhysX failure (out of GPU memory: "Scene state is corrupted")
             # does not raise; the scene just stops updating and training goes
@@ -661,17 +502,6 @@ def run(args: argparse.Namespace) -> int:
             if previous_robot_positions is not None and torch.equal(robot_positions, previous_robot_positions):
                 raise RuntimeError("no robot moved during the rollout: the physics stopped (PhysX failure?)")
             previous_robot_positions = robot_positions.clone()
-            # Promote the weights that played the qualifying matches: the
-            # rollout's policy, before this iteration's update changes it
-            # (one update is num_learning_epochs x num_mini_batches Adam
-            # steps that no match has judged).
-            promoted = False
-            if gate.ready():
-                best.load_state_dict(policy.state_dict())
-                generation = gate.promote()
-                adr.new_opponent(generation)
-                save_best(generation)
-                promoted = True
             update_started = time.perf_counter()
             with torch.no_grad():
                 algorithm.compute_returns(observation)
@@ -681,16 +511,6 @@ def run(args: argparse.Namespace) -> int:
                     raise RuntimeError(f"non-finite PPO loss: {losses}")
             update_seconds = time.perf_counter() - update_started
 
-            if frozen is None and iteration % args.snapshot_interval == 0:
-                snapshots[iteration] = acting_state()
-                # The reference is the snapshot eval_lag_iterations back (or
-                # the oldest kept, early on); older snapshots are dropped.
-                target = max(0, iteration - args.eval_lag_iterations)
-                if target != adr.eval_opponent and target in snapshots:
-                    lagged.load_state_dict(snapshots[target], strict=False)
-                    adr.eval_opponent = target
-                    evaluation.set_opponent(target, clear=False)
-                snapshots = {key: value for key, value in snapshots.items() if key >= adr.eval_opponent}
             episodes_all = (
                 {name: torch.cat([batch[name] for batch in batches]) for name in batches[0]} if batches else {}
             )
@@ -698,22 +518,10 @@ def run(args: argparse.Namespace) -> int:
                 "iteration": iteration,
                 "summary": summarize(episodes_all, env.step_dt),
                 "adr": adr.take_period_metrics(),
-                "gate": gate.take_period_metrics(),
-                **(
-                    {
-                        "pool_match_score": float(
-                            (0.5 + 0.5 * episodes_all["red_goal"][pm].float() - 0.5 * episodes_all["blue_goal"][pm].float()).mean()
-                        )
-                        if bool((pm := (episodes_all["env_id"] >= selfplay + best_only) & (episodes_all["env_id"] < selfplay + versus) & (episodes_all["kind"] == MATCH)).any())
-                        else None
-                    }
-                    if pool_slices and episodes_all and "env_id" in episodes_all
-                    else {}
-                ),
-                "eval": evaluation.take_period_metrics(),
-                "promoted": promoted,
                 "losses": {name: float(value) for name, value in losses.items()},
                 "magnet_coef": algorithm.magnet_coef,
+                "magnet_std": algorithm.magnet_std,
+                "wall_resets": adr.wall_resets,
                 "learning_rate": float(algorithm.learning_rate),
                 "action_std": float(policy.std.mean()),
                 # Robot-steps since this process started where the blow-up guard bit.
@@ -739,9 +547,6 @@ def run(args: argparse.Namespace) -> int:
                 f"{name}=[{values['low']:.2f},{values['high']:.2f}]" for name, values in record["adr"]["knobs"].items()
             )
 
-            def score(value: float | None) -> str:
-                return "nan" if value is None else f"{value:.3f}"
-
             print(
                 f"iteration={iteration} episodes={summary['episodes']} "
                 f"selfplay_goal={summary.get('selfplay', {}).get('advantaged_goal', float('nan')):.3f} "
@@ -751,10 +556,8 @@ def run(args: argparse.Namespace) -> int:
                 f"mate_touch={summary.get('selfplay', {}).get('teammate_contact_share', float('nan')):.2f} "
                 f"opp_touch={summary.get('selfplay', {}).get('opponent_contact_share', float('nan')):.2f} "
                 f"defense_success={summary.get('selfplay', {}).get('defense_probe_success', float('nan')):.3f} "
-                f"eval={score(record['eval']['window_score'])} "
-                f"generation={gate.generation} best_window={score(record['gate']['window_score'])} "
                 f"std={record['action_std']:.3f} {ranges} "
-                f"sps={record['timing']['robot_steps_per_second']:.0f}" + (" PROMOTED" if promoted else ""),
+                f"sps={record['timing']['robot_steps_per_second']:.0f}",
                 flush=True,
             )
             if out_of_time:

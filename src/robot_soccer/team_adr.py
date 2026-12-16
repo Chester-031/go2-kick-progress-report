@@ -374,6 +374,37 @@ def match_starts(count: int, generator: torch.Generator) -> tuple[torch.Tensor, 
     return robot, yaw, ball, side
 
 
+def duels(n: int, g: torch.Generator):
+    """Draw legal, roughly simultaneous challenges in open play and by the boards.
+    Both supporting robots have random positions. Neither team gets a fixed role.
+    Return a validity mask to retain ordinary starts on sampling failure.
+    """
+    copies = 16
+    total = n * copies
+    limit = torch.tensor(ROBOT_FIELD_LIMIT_XY, dtype=torch.float64)
+    robot = _uniform((total, 4, 2), -limit, limit, g)
+    ball = _uniform((total, 2), -1., 1., g) * torch.tensor([3.45, 1.85])
+    board = torch.rand(total, generator=g) < 0.5
+    ball[board, 1] = ball[board, 1].sign() * _uniform((int(board.sum()),), 1.96, 2.12, g)
+    # Along the boards the challengers approach from opposite ends.
+    angle = _uniform((total,), -math.pi, math.pi, g)
+    angle[board] = torch.where(angle[board] < 0., math.pi, 0.).double()
+    yaw = _uniform((total, 4), -math.pi, math.pi, g)
+    idx = torch.arange(total)
+    for team in range(2):
+        lead = 2 * team + torch.randint(0, 2, (total,), generator=g)
+        theta = angle + team * math.pi + _uniform((total,), -.55, .55, g)
+        theta[board] = angle[board] + team * math.pi + _uniform((int(board.sum()),), .05, .55, g) * (
+            -ball[board, 1].sign() * torch.cos(angle[board] + team * math.pi))
+        direction = torch.stack([theta.cos(), theta.sin()], 1)
+        robot[idx, lead] = ball + direction * _uniform((total, 1), .58, .95, g)
+        yaw[idx, lead] = theta + math.pi + _uniform((total,), -.7, .7, g)
+    fits = start_is_legal(robot, ball).view(n, copies)
+    chosen = torch.arange(n) * copies + fits.to(torch.uint8).argmax(1)
+    side = torch.randint(0, 2, (n,), generator=g) * 2 - 1
+    return robot[chosen], yaw[chosen], ball[chosen], side, fits.any(1)
+
+
 class TeamADR:
     """The knob ranges, how starts sample them, and how probe results move
     them.  Call it with the env ids being reset to get a ``TeamStart``;
@@ -431,6 +462,8 @@ class TeamADR:
         self.low_threshold = float(low_threshold)
         self.high_threshold = float(high_threshold)
         self.generator = torch.Generator().manual_seed(int(seed))
+        self.pressure = False
+        self.duel_generator = torch.Generator().manual_seed(int(seed) + 270000)
         # Which best policy versus-best episodes start against, and the id
         # of the reference evaluation episodes start against (both set by
         # the trainer).
@@ -686,6 +719,16 @@ class TeamADR:
             values[rows] = float("nan")
             advantaged[rows] = -1
             lead[rows] = -1
+        if self.pressure:
+            candidates = torch.nonzero(evaluation & (ids % 4 != 0)).flatten()
+            if candidates.numel():
+                r, y, b, side, fits_duel = duels(len(candidates), self.duel_generator)
+                rows = candidates[fits_duel]
+                robot[rows], yaw[rows] = r[fits_duel], y[fits_duel]
+                ball[rows], red_side[rows] = b[fits_duel], side[fits_duel]
+                values[rows] = float("nan")
+                advantaged[rows] = lead[rows] = -1
+                difficulty[rows] = -2.0  # separate label in eval.by_difficulty
         knob[(kind != PROBE) & ~defense_probe] = -1
         edge[(kind != PROBE) & ~defense_probe] = -1
         revision[(kind != PROBE) & ~defense_probe] = -1
@@ -877,6 +920,7 @@ class TeamADR:
             "scoring_attempts": self._attempts.tolist(),
             "scoring_scored": self._scored.tolist(),
             "generator_state": self.generator.get_state(),
+            "duel_generator_state": self.duel_generator.get_state(),
         }
 
     @classmethod
@@ -934,3 +978,5 @@ class TeamADR:
             self._attempts = torch.tensor(state["scoring_attempts"], dtype=torch.float64)
             self._scored = torch.tensor(state["scoring_scored"], dtype=torch.float64)
         self.generator.set_state(state["generator_state"])
+        if "duel_generator_state" in state:
+            self.duel_generator.set_state(state["duel_generator_state"])

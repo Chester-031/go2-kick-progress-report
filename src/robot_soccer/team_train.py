@@ -113,6 +113,7 @@ def _parser() -> argparse.ArgumentParser:
         help="also stop after the iteration that ends this long after training started (Isaac start-up not counted)",
     )
     parser.add_argument("--checkpoint-interval", type=int, default=100)
+    parser.add_argument("--pressure", action="store_true", help="Contest starts in 3/4 of reference slots")
     parser.add_argument("--seed", type=int, default=83001)
     for name, value in DEFAULTS.items():
         parser.add_argument("--" + name.replace("_", "-"), type=type(value), default=value)
@@ -413,6 +414,7 @@ def run(args: argparse.Namespace) -> int:
         high_threshold=args.adr_high_threshold,
         seed=args.seed,
     )
+    adr.pressure = args.pressure
     gate = BestPolicyGate(window=args.gate_window, threshold=args.gate_threshold)
     evaluation = MatchRecord(kind=EVAL, window=args.eval_window, current_opponent_only=False)
     resumed: Mapping[str, Any] | None = None

@@ -135,6 +135,14 @@ def _parser() -> argparse.ArgumentParser:
         "team_adr) once every attack stage has opened; 0 = none",
     )
     parser.add_argument(
+        "--defense-trigger-m",
+        type=float,
+        default=2.5,
+        help="defense episodes also wait until self-play scores at least half the time from a ball this far from "
+        "goal (team_adr scoring band; 2.5 = DEFENSE_TRIGGER_BALL_GOAL_M); 0 = start them as soon as every attack "
+        "stage has opened",
+    )
+    parser.add_argument(
         "--floor-contact-penalty",
         type=float,
         default=1.0,
@@ -157,6 +165,19 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         default=math.inf,
         help="seconds of contact that double the robot contact charge, up to a goal a second (default: never)",
+    )
+    parser.add_argument(
+        "--lead-stages",
+        default="robot_ball_distance_m:4,ball_goal_distance_m:4",
+        help="knobs that open one at a time before the rest, as knob:upper-edge pairs in order (team_adr); "
+        "'' = every knob from the start",
+    )
+    parser.add_argument(
+        "--placement-retries",
+        type=int,
+        default=0,
+        help="extra rounds of start draws for a self-play or probe start that does not fit on the field before "
+        "it falls back (probes: counts as a failure); 0 = none",
     )
     parser.add_argument("--adr-buffer-size", type=int, default=64)
     parser.add_argument("--adr-low-threshold", type=float, default=0.2)
@@ -370,7 +391,7 @@ def run(args: argparse.Namespace) -> int:
     from .regularized_ppo import RegularizedPPO, magnet_coefficient
     from .runtime import policy_module, prepare_output_directory, runner_config
     from .shaping import PotentialShaping, ShapingWeights
-    from .team_adr import EVAL, MATCH, TeamADR
+    from .team_adr import EVAL, MATCH, TeamADR, parse_lead_stages
     from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TICK_HZ, TeamSoccerEnv
     from .team_env_cfg import team_soccer_env_cfg
 
@@ -412,6 +433,9 @@ def run(args: argparse.Namespace) -> int:
         low_threshold=args.adr_low_threshold,
         high_threshold=args.adr_high_threshold,
         seed=args.seed,
+        lead_stages=parse_lead_stages(args.lead_stages),
+        placement_retries=args.placement_retries,
+        defense_trigger_m=args.defense_trigger_m,
     )
     gate = BestPolicyGate(window=args.gate_window, threshold=args.gate_threshold)
     evaluation = MatchRecord(kind=EVAL, window=args.eval_window, current_opponent_only=False)

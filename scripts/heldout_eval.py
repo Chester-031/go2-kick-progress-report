@@ -97,7 +97,15 @@ def main() -> None:
     # The training scene (50 Hz ticks); its startup randomization is seeded
     # by the bank's seed, so every slot's physics is the same in every run.
     scene = ManagerBasedRLEnv(
-        cfg=team_soccer_env_cfg(control=args.control, num_envs=count, seed=args.seed_base, device=args.device)
+        cfg=team_soccer_env_cfg(
+            control=args.control,
+            num_envs=count,
+            seed=args.seed_base,
+            device=args.device,
+            full_sensors=True,
+            fast_physx=False,
+            simplify_colliders=False,
+        )
     )
     env = TeamSoccerEnv(scene=scene, reset_sampler=sampler, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))
     blue_actor, blue_inputs = frozen_actor(args.blue, args.device)

@@ -320,7 +320,7 @@ class TeamSoccerEnv:
         self._fast_cpu_sampler: FastCPUADRSampler | None = None
         if (
             self._fast_substep is not None
-            and isinstance(reset_sampler, TeamADR)
+            and type(reset_sampler) is TeamADR
             and os.environ.get("ROBOT_SOCCER_FAST_SAMPLER", "1") != "0"
         ):
             self._fast_cpu_sampler = FastCPUADRSampler(

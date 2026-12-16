@@ -101,6 +101,7 @@ def main() -> None:
             seed=args.seed,
             device=args.device,
             full_sensors=True,
+            fast_physx=False,
             simplify_colliders=False,
         )
     )

@@ -103,7 +103,15 @@ def main() -> None:
             "defense_active": training_adr.defense_active,
             "seed": args.seed,
         }
-    cfg = team_soccer_env_cfg(control=args.control, num_envs=count, seed=args.seed, device=args.device)
+    cfg = team_soccer_env_cfg(
+        control=args.control,
+        num_envs=count,
+        seed=args.seed,
+        device=args.device,
+        full_sensors=True,
+        fast_physx=False,
+        simplify_colliders=False,
+    )
     cfg.decimation = 200 // EVAL_TICK_HZ
     scene = ManagerBasedRLEnv(cfg=cfg)
     env = TeamSoccerEnv(scene=scene, reset_sampler=adr, shaping=PotentialShaping(ShapingWeights(), gamma=0.99))

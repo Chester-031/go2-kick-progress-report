@@ -31,6 +31,7 @@ from .team_adr import (
     DEFENDER_SPOTS_M,
     DEFENSE,
     DEFENSE_MIN_BALL_GOAL_M,
+    DEFENSE_TRIGGER_BALL_GOAL_M,
     EVAL,
     LANE_GUARD_UNTIL_M,
     MATCH,
@@ -1626,6 +1627,9 @@ class FastTeamADRSampler:
             high = np.where(mask, np.maximum(np.minimum(high, band[None, :]), low), high)
             ball_goal_idx = PARAMETER_INDEX["ball_goal_distance_m"]
             low[defense, ball_goal_idx] = np.maximum(low[defense, ball_goal_idx], np.float32(DEFENSE_MIN_BALL_GOAL_M))
+            high[defense, ball_goal_idx] = np.maximum(
+                high[defense, ball_goal_idx], np.float32(DEFENSE_TRIGGER_BALL_GOAL_M)
+            )
 
         difficulty = np.full((count,), -1.0, dtype=np.float32)
         eval_mask = kind == EVAL
@@ -1657,14 +1661,16 @@ class FastTeamADRSampler:
         lane_guard = bool(adr._ranges[robot_ball_idx, UPPER] < LANE_GUARD_UNTIL_M)
         symmetric_kind = kind == MATCH
 
-        for group_mask, placement in (
-            (eval_mask, "minimum"),
-            ((~eval_mask) & (~symmetric_kind), adr.placement),
+        for group_mask, placement, is_eval in (
+            (eval_mask, "minimum", True),
+            ((~eval_mask) & (~symmetric_kind), adr.placement, False),
         ):
             remaining = np.flatnonzero(group_mask)
             if remaining.size == 0:
                 continue
-            for copies, other_cands in ((2, 4), (6, 12), (24, 32)):
+            extra_retries = int(getattr(adr, "placement_retries", 0)) if not is_eval else 0
+            stages = ((2, 4), (6, 12), (24, 32)) + ((32, 32),) * extra_retries
+            for copies, other_cands in stages:
                 m = int(remaining.size)
                 if m == 0:
                     break

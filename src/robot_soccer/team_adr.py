@@ -84,7 +84,13 @@ the whole ADR range, whose edges sit where it scores 20-40% of the time,
 with the ball at least ``DEFENSE_MIN_BALL_GOAL_M`` from goal to leave room
 for the defenders; so the attacker alone would usually score from there.
 Defense episodes only start once every attack stage has opened and the
-ball-goal band reaches ``DEFENSE_TRIGGER_BALL_GOAL_M`` (``defense_active``).
+ball-goal band reaches ``defense_trigger_m`` (``DEFENSE_TRIGGER_BALL_GOAL_M``
+by default; ``defense_active``).  The band is measured in self-play, so as
+the policy learns to defend it narrows: on 2026-11-26 it never reached 2.5 m
+in two of three seeds over 16,000 updates and those seeds played no defense
+episodes at all.  A lower trigger (0: as soon as the stages have opened)
+starts them anyway, the ball then drawn out to at least
+``DEFENSE_TRIGGER_BALL_GOAL_M`` from goal even where the band ends nearer.
 A ``probe_share`` of them probe the defense knob, in self-play: the
 learner attacks itself, so success = the attack did not score measures
 defense against an attacker that can score (a versus-best probe would
@@ -98,7 +104,14 @@ Starts that do not fit (robots off the field, closer than
 pinned value.  A probe still unplaceable after that counts as a failure at
 its edge (attack probes in versus-best slots and defense probes in
 self-play alike) and becomes a match; any other start that does not fit
-takes a match start.
+takes a match start.  With ``placement_retries`` (0 by default) a
+self-play, probe or defense start that does not fit among its
+``_START_CANDIDATES`` draws gets up to that many more rounds of as many
+draws first, the pinned value kept.  Far robot-ball values fit only with
+the ball near a corner of the attacked half: on 2026-11-25 the robot-ball
+edge stalled at 5.5-6.5 m of 8 m with about two thirds of its probes
+unplaced after 32 draws (counted as failures) while 87-94% of the placed
+ones scored, so the edge measured the sampler, not the attacker.
 
 Every start carries tags that come back in the finished-episode records:
 ``kind``, ``defense`` (a defense episode), ``advantaged_team`` (the
@@ -215,6 +228,25 @@ class TeamStart:
 
 def _uniform(shape: tuple[int, ...], low: Any, high: Any, generator: torch.Generator) -> torch.Tensor:
     return low + (high - low) * torch.rand(shape, generator=generator, dtype=torch.float64)
+
+
+# The lead stages as team_train's --lead-stages takes them: knob:upper-edge
+# pairs, comma separated, in order.
+DEFAULT_LEAD_STAGES = "robot_ball_distance_m:4,ball_goal_distance_m:4"
+
+
+def parse_lead_stages(text: str) -> tuple[tuple[str, float], ...]:
+    """``knob:until,knob:until`` -> ((knob, until), ...); empty: no stages."""
+
+    stages = []
+    for part in (piece.strip() for piece in text.split(",")):
+        if not part:
+            continue
+        name, _, until = part.partition(":")
+        if name not in PARAMETER_INDEX or not until:
+            raise ValueError(f"bad lead stage {part!r}: want knob:upper-edge")
+        stages.append((name, float(until)))
+    return tuple(stages)
 
 
 def start_is_legal(robot_xy: torch.Tensor, ball_xy: torch.Tensor) -> torch.Tensor:
@@ -394,6 +426,8 @@ class TeamADR:
         eval_difficulties: Sequence[float] = (0.25, 0.5, 1.0),
         design: str = "shared",
         defense_share: float = 0.0,
+        placement_retries: int = 0,
+        defense_trigger_m: float = DEFENSE_TRIGGER_BALL_GOAL_M,
     ) -> None:
         if min(num_versus_best_envs, num_eval_envs) < 0 or num_versus_best_envs + num_eval_envs > num_envs:
             raise ValueError("versus-best and evaluation slots must fit in num_envs")
@@ -407,6 +441,12 @@ class TeamADR:
             raise ValueError(f"design must be one of {tuple(DESIGNS)}")
         if not 0.0 <= defense_share <= 1.0:
             raise ValueError("defense_share must be in [0, 1]")
+        if placement_retries < 0:
+            raise ValueError("placement_retries must not be negative")
+        self.placement_retries = int(placement_retries)
+        if not defense_trigger_m >= 0.0:
+            raise ValueError("defense_trigger_m must not be negative")
+        self.defense_trigger_m = float(defense_trigger_m)
         if defense_share > 0.0 and design == "ball":
             raise ValueError("defense episodes need a lead attacker: not with the ball design")
         self.defense_share = float(defense_share)
@@ -526,14 +566,15 @@ class TeamADR:
     def defense_active(self) -> bool:
         """Whether defense episodes are being played: they are asked for
         (``defense_share``), every attack stage has opened, and the attacker
-        scores from a ball DEFENSE_TRIGGER_BALL_GOAL_M from goal
-        (``scoring_band_high``), far enough out for defenders to fit."""
+        scores from a ball ``defense_trigger_m`` from goal
+        (``scoring_band_high``; DEFENSE_TRIGGER_BALL_GOAL_M by default, far
+        enough out for defenders to fit; 0: no condition on the band)."""
 
-        return (
-            self.defense_share > 0.0
-            and self.lead_done
-            and float(self.scoring_band_high()[PARAMETER_INDEX["ball_goal_distance_m"]]) >= DEFENSE_TRIGGER_BALL_GOAL_M
-        )
+        if not (self.defense_share > 0.0 and self.lead_done):
+            return False
+        if self.defense_trigger_m <= 0.0:
+            return True
+        return float(self.scoring_band_high()[PARAMETER_INDEX["ball_goal_distance_m"]]) >= self.defense_trigger_m
 
     def _open_gate_if_due(self) -> None:
         while not self.lead_done:
@@ -606,6 +647,11 @@ class TeamADR:
             )[defense[:, None] & ~unused[None, :]]
             ball_goal = PARAMETER_INDEX["ball_goal_distance_m"]
             low[defense, ball_goal] = low[defense, ball_goal].clamp(min=DEFENSE_MIN_BALL_GOAL_M)
+            # A lowered trigger can start defense while the band ends short of
+            # DEFENSE_MIN_BALL_GOAL_M: the ball still goes out to at least
+            # DEFENSE_TRIGGER_BALL_GOAL_M (with the default trigger the band
+            # already reaches it, so this changes nothing).
+            high[defense, ball_goal] = high[defense, ball_goal].clamp(min=DEFENSE_TRIGGER_BALL_GOAL_M)
         # Evaluation episodes: a fixed difficulty's ranges, either team attacking.
         difficulty = torch.full((count,), -1.0, dtype=torch.float64)
         eval_rows = torch.nonzero(kind == EVAL).flatten()
@@ -656,6 +702,32 @@ class TeamADR:
             values[rows] = drawn[copied][pick]
             robot[rows], yaw[rows], ball[rows], red_side[rows] = (part[pick] for part in placed[:4])
             fits[rows] = row_fits.any(dim=1)
+        # More rounds of draws for ADR starts that did not fit (only when
+        # asked, so runs without retries keep their random sequence).
+        retry = ~fits & ((kind == SELFPLAY) | (kind == PROBE))
+        for _ in range(self.placement_retries):
+            rows = torch.nonzero(retry).flatten()
+            if rows.numel() == 0:
+                break
+            again_low, again_high = low[rows].repeat_interleave(copies, 0), high[rows].repeat_interleave(copies, 0)
+            again = _uniform((int(rows.numel()) * copies, len(PARAMETERS)), again_low, again_high, generator)
+            placed = team_starts(
+                again,
+                lead[rows].repeat_interleave(copies),
+                generator,
+                placement=self.placement,
+                shared_range=torch.stack((again_low[:, robot_ball], again_high[:, robot_ball]), dim=1),
+                lane_guard=bool(self._ranges[robot_ball, UPPER] < LANE_GUARD_UNTIL_M),
+                defense=defense[rows].repeat_interleave(copies),
+            )
+            row_fits = placed[4].view(-1, copies)
+            found = row_fits.any(dim=1)
+            pick = (torch.arange(rows.numel()) * copies + row_fits.to(torch.uint8).argmax(dim=1))[found]
+            done = rows[found]
+            values[done] = again[pick]
+            robot[done], yaw[done], ball[done], red_side[done] = (part[pick] for part in placed[:4])
+            fits[done] = True
+            retry[done] = False
         # Knobs the design does not use have no value (evaluation starts use
         # them all); the defense knob has one in defense episodes.
         no_value = (kind != EVAL)[:, None] & unused[None, :]
@@ -909,6 +981,9 @@ class TeamADR:
             low_threshold=float(setting("adr_low_threshold", 0.2)),
             high_threshold=float(setting("adr_high_threshold", 0.4)),
             seed=seed,
+            lead_stages=parse_lead_stages(str(setting("lead_stages", DEFAULT_LEAD_STAGES))),
+            placement_retries=int(setting("placement_retries", 0)),
+            defense_trigger_m=float(setting("defense_trigger_m", DEFENSE_TRIGGER_BALL_GOAL_M)),
         )
         sampler.load_state_dict(adr_state)
         sampler.generator.manual_seed(int(seed))

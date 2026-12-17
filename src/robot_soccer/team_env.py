@@ -1,55 +1,8 @@
 """The 2v2 soccer task over the four-robot Isaac Lab scene.
 
 Robots 0 and 1 are red, 2 and 3 blue (``team_adr.ROBOT_TEAM``).  Every
-policy step each robot sends 12 joint-position actions (one native 50 Hz
-tick).  After the tick the task checks, per environment:
-
-- a goal: the ball's centre past a goal line inside the mouth scores for
-  the team attacking that goal (whoever touched it last);
-- ball out over a side or end line, or any robot out of the walled arena:
-  the episode ends with no score (a goal on that tick does not count);
-- the 20 s horizon: the episode ends with no score.
-
-Falls end nothing; episodes count them.  Touching the ball is judged from
-geometry (``TeamSoccerEnv._near_ball``): the scene has no ball contact
-sensor (see ``team_env_cfg``).
-
-Rewards, per robot: +1 when its team scores and -1 when it concedes, plus
-the potential-based shaping of ``shaping`` (ball to the goal its team
-attacks, the robot to the ball, base height, upright; zero potential after
-any terminal transition, so the horizon is a true finite horizon and PPO
-never bootstraps across it).  There are no motion penalties: with the stock
-Go2 regularizers in the reward, standing still cost less than trying, so
-robots that could not count on scoring (the three away from the ball, and
-an attacker facing defenders) learned to stand still.  The stock
-regularizers (joint torque, joint acceleration, action rate at the stock
-weights) are still measured per robot and logged as ``motion_cost``, to
-watch for harsh gaits.  What is charged is a robot having any part but its
-feet on the floor (``floor_contact_penalty`` once per touchdown, then
-``floor_contact_penalty_per_second`` while it stays down): without motion
-penalties robots spent about half the match on their backs, and with them
-they moved kneeling on their rear shins.  Being on the floor is judged
-from geometry (``TeamSoccerEnv._on_floor``): the links' contact sensors give
-the net force on a link, not what it touched.  Touching another robot, teammate or opponent, can be
-charged too, to both robots, from contact sensors filtered robot against
-robot (``TeamSoccerEnv._touching``: physics names the robot a link pushes
-on), at a rate that grows with how long they have been in touch
-(``robot_contact_penalty_per_second``, doubling every
-``robot_contact_doubling_seconds``, up to
-``ROBOT_CONTACT_MAX_PENALTY_PER_SECOND``): in recorded self-play, touches
-over 1 s were 13% of touches but 78% of the time robots touched, so a flat
-charge large enough to stop the long clinches would also tax the brief
-bumps of play.
-
-Each robot's observation (``TEAM_OBSERVATION_DIM``) is the single-robot
-70-D observation (``observations.build_entity_observation``: 48-D stock
-proprioception and 22 task features), with its nearest opponent in the
-opponent slot, followed by 8 features: its teammate's and its other
-opponent's position and velocity, in its body frame.
-
-Starts come from a ``team_adr.TeamADR``-like sampler called with the env
-ids being reset; its tags come back in the finished-episode records
-(``extras["episodes"]``, one row per finished environment).
+policy step each robot sends 12 joint-position or joint-velocity actions
+(one native 50 Hz tick).
 """
 
 from __future__ import annotations
@@ -64,6 +17,15 @@ import torch
 from . import timing
 from .config import POLICY_OBSERVATION_DIM, FieldGeometry
 from .contact import ROBOT_BODY_NAMES
+from .fast_ops import (
+    PROPRIO_NOISE_SCALE_33,
+    FastCPUADRSampler,
+    build_go2_capsule_tables,
+    compute_capsule_touching_eager,
+    compute_post_step_fused_eager,
+    compute_team_observation_eager,
+    link_geometry_signals,
+)
 from .fast_step import SceneStep, detach_sensors, force_matrix_reader, sync_free_contact_refresh
 from .observations import build_entity_observation, world_to_body, yaw_from_quaternion_wxyz
 from .shaping import PotentialShaping, ShapingState
@@ -75,54 +37,24 @@ from .task_limits import (
     ROBOT_ARENA_HALF_WIDTH_M,
     TERMINAL_GOAL_HALF_WIDTH_M,
 )
-from .team_adr import NUM_ROBOTS, ROBOT_TEAM, TeamADR, TeamStart
+from .team_adr import NUM_ROBOTS, PARAMETERS, ROBOT_TEAM, TeamADR, TeamStart
 
-# Ticks per second of ``TeamSoccerEnv.step`` in the training scene (stock Go2:
-# 200 Hz physics, decimation 4).
 TICK_HZ = 50
-# Names of each robot's scene entities, in robot order (``team_env_cfg``).
 ROBOT_ASSETS = ("robot", "robot_1", "robot_2", "robot_3")
 ROBOT_PRIMS = ("Robot", "Robot_1", "Robot_2", "Robot_3")
 OBSERVATION_GROUPS = ("policy", "robot_1", "robot_2", "robot_3")
 CONTACT_SENSORS = ("contact_forces", "contact_forces_1", "contact_forces_2", "contact_forces_3")
-# Robot-robot contact sensors (``team_env_cfg``), one per robot link, rows by
-# robot and columns in ROBOT_BODY_NAMES order: each is filtered against every
-# link of the later robots (PhysX filters one sensor body against many
-# bodies, not several against several), those robots in robot order and each
-# one's links in ROBOT_BODY_NAMES order.  The force between two robots is
-# equal and opposite, so each pair is sensed once, from its lower-numbered
-# robot, and the last robot has none: half the filter pairs, which cost
-# PhysX startup and step time (at 8192 environments, sensing every pair from
-# both sides took 12.6 min to start against 7.0 for once and 0.8 for none).
 ROBOT_CONTACT_SENSORS = tuple(
     tuple(f"robot_contact_{robot}_{link}" for link in ROBOT_BODY_NAMES) if robot < NUM_ROBOTS - 1 else ()
     for robot in range(NUM_ROBOTS)
 )
 TEAM_EXTRA_FEATURES = 8
 TEAM_OBSERVATION_DIM = POLICY_OBSERVATION_DIM + TEAM_EXTRA_FEATURES
-# Columns of the single-robot observation that describe its opponent (body
-# x, y, vx, vy, present): always zero in single-robot training, so a frozen
-# single-robot policy playing here is shown zeros there.
 SINGLE_ROBOT_OPPONENT_COLUMNS = slice(60, 65)
 OUTCOMES = ("red_goal", "blue_goal", "boundary", "timeout")
-# The parts of a robot's discounted episode reward the episode records keep
-# (``ledger_<name>``): reward = goal + shaping - the three charges.
 LEDGER = ("goal", "shaping", "touchdown_charge", "floor_charge", "contact_charge")
-# A robot touches the ball when the ball's centre is this close to one of
-# its body origins (``TeamSoccerEnv._near_ball``).
 TOUCH_DISTANCE_M = 0.21
-# Guard against a physics blow-up (robots colliding can spike a joint's
-# velocity by orders of magnitude for a tick): observations are clipped to
-# this, and the environment counts how often it bites.
 OBSERVATION_LIMIT = 100.0
-# A robot has a part other than its feet on the floor when it is tilted
-# more than 60 degrees (its up axis below FLOOR_TILT_UP_Z: on its side or
-# back, something else must be touching), or a link's origin is below that
-# link's height here (metres; name fragments, first match).  Calibrated on
-# recorded 2v2 play: in upright walking the base stays above 0.24 m, the
-# knees (calf origins) above 0.05 m, hips, thighs and upper head above
-# 0.13 m and the lower head above 0.065 m; a knee origin within 3 cm of the
-# floor is the shin lying on it.  Feet are never counted.
 FLOOR_TILT_UP_Z = 0.5
 FLOOR_LINK_HEIGHT_M = {
     "base": 0.12,
@@ -132,11 +64,7 @@ FLOOR_LINK_HEIGHT_M = {
     "Head_upper": 0.06,
     "Head_lower": 0.04,
 }
-# The robot contact charge doubles with contact time but stops at a goal a
-# second, so that long clinches cannot swamp every other reward.
 ROBOT_CONTACT_MAX_PENALTY_PER_SECOND = 1.0
-# Stock Go2 regularizer weights (per second; times the 0.02 s step), used
-# only for the logged motion cost.
 TORQUE_WEIGHT = 2.0e-4
 JOINT_ACCELERATION_WEIGHT = 2.5e-7
 ACTION_RATE_WEIGHT = 0.01
@@ -154,8 +82,8 @@ def rows_to_cpu(columns: dict[str, torch.Tensor], rows: torch.Tensor) -> dict[st
     count = int(rows.numel())
     out: dict[str, torch.Tensor] = {}
     for names in by_dtype.values():
-        flat = torch.cat([columns[name].reshape(columns[name].shape[0], -1) for name in names], dim=1)
-        host = flat[rows].cpu()
+        selected = [columns[name][rows].reshape(count, -1) for name in names]
+        host = torch.cat(selected, dim=1).cpu()
         start = 0
         for name in names:
             shape = tuple(columns[name].shape[1:])
@@ -163,6 +91,112 @@ def rows_to_cpu(columns: dict[str, torch.Tensor], rows: torch.Tensor) -> dict[st
             out[name] = host[:, start : start + width].reshape(count, *shape).contiguous()
             start += width
     return {name: out[name] for name in columns}
+
+
+def _slice_columns_gpu(columns: dict[str, torch.Tensor], rows: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Slice ``columns`` at ``rows`` on device (zero host sync) for deferred CPU export."""
+
+    return {name: value[rows] for name, value in columns.items()}
+
+
+def _batches_to_cpu(gpu_batches: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    """Concatenate deferred GPU episode slices and copy to CPU in one transfer per dtype."""
+
+    if not gpu_batches:
+        return {}
+    names = list(gpu_batches[0])
+    cat_gpu = {name: torch.cat([b[name] for b in gpu_batches], dim=0) for name in names}
+    count = int(cat_gpu[names[0]].shape[0])
+    by_dtype: dict[torch.dtype, list[str]] = {}
+    for name, value in cat_gpu.items():
+        by_dtype.setdefault(value.dtype, []).append(name)
+    out: dict[str, torch.Tensor] = {}
+    for dtype_names in by_dtype.values():
+        host = torch.cat([cat_gpu[name].reshape(count, -1) for name in dtype_names], dim=1).cpu()
+        start = 0
+        for name in dtype_names:
+            shape = tuple(cat_gpu[name].shape[1:])
+            width = math.prod(shape)
+            out[name] = host[:, start : start + width].reshape(count, *shape).contiguous()
+            start += width
+    return {name: out[name] for name in names}
+
+
+def _packed_batches_to_cpu(
+    batches: list[tuple[torch.Tensor, ...]],
+) -> dict[str, torch.Tensor]:
+    """Concatenate packed GPU episode tuples and copy to CPU in 3 bulk transfers."""
+
+    if not batches:
+        return {}
+    n_params = len(PARAMETERS)
+    env_id_g = torch.cat([b[0] for b in batches], dim=0)
+    out_b_g = torch.cat([b[1] for b in batches], dim=0)        # [M, 4] bool
+    ep_len_g = torch.cat([b[2] for b in batches], dim=0)       # [M] i64
+    ep_f32_g = torch.cat([b[3] for b in batches], dim=0)       # [M, 12, 4] f32
+    ep_i64_g = torch.cat([b[4] for b in batches], dim=0)       # [M, 3, 4] i64
+    touched_g = torch.cat([b[5] for b in batches], dim=0)      # [M, 4] bool
+    tags_f32_g = torch.cat([b[6] for b in batches], dim=0)     # [M, P+1] f32
+    tags_i64_g = torch.cat([b[7] for b in batches], dim=0)     # [M, 7] i64
+    tags_bool_g = torch.cat([b[8] for b in batches], dim=0)    # [M] bool
+    m = int(env_id_g.shape[0])
+
+    # 3 single-sync bulk D2H transfers (one per dtype).
+    f32_cpu = torch.cat((ep_f32_g.reshape(m, 48), tags_f32_g), dim=1).cpu()
+    i64_cpu = torch.cat((env_id_g.unsqueeze(1), ep_len_g.unsqueeze(1), ep_i64_g.reshape(m, 12), tags_i64_g), dim=1).cpu()
+    bool_cpu = torch.cat((out_b_g, touched_g, tags_bool_g.unsqueeze(1)), dim=1).cpu()
+
+    ep_f32 = f32_cpu[:, :48].reshape(m, 12, NUM_ROBOTS)
+    tags_f32 = f32_cpu[:, 48:]
+    env_id = i64_cpu[:, 0].contiguous()
+    ep_len = i64_cpu[:, 1].contiguous()
+    ep_i64 = i64_cpu[:, 2:14].reshape(m, 3, NUM_ROBOTS)
+    tags_i64 = i64_cpu[:, 14:21]
+
+    red_goal = bool_cpu[:, 0].contiguous()
+    blue_goal = bool_cpu[:, 1].contiguous()
+    boundary = bool_cpu[:, 2].contiguous()
+    timeout = bool_cpu[:, 3].contiguous()
+    touched = bool_cpu[:, 4:8].contiguous()
+    defense = bool_cpu[:, 8].contiguous()
+
+    outcome = torch.full((m,), OUTCOMES.index("timeout"), dtype=torch.long)
+    outcome = torch.where(boundary, OUTCOMES.index("boundary"), outcome)
+    outcome = torch.where(blue_goal, OUTCOMES.index("blue_goal"), outcome)
+    outcome = torch.where(red_goal, OUTCOMES.index("red_goal"), outcome)
+
+    out: dict[str, torch.Tensor] = {
+        "outcome": outcome,
+        "red_goal": red_goal,
+        "blue_goal": blue_goal,
+        "boundary": boundary,
+        "timeout": timeout,
+        "episode_steps": ep_len,
+        "touched": touched,
+        "falls": ep_i64[:, 0, :].contiguous(),
+        "shaping_return": ep_f32[:, 0, :].contiguous(),
+        "motion_cost": ep_f32[:, 1, :].contiguous(),
+        "floor_touchdowns": ep_i64[:, 1, :].contiguous(),
+        "floor_seconds": ep_f32[:, 2, :].contiguous(),
+        "robot_touches": ep_i64[:, 2, :].contiguous(),
+        "teammate_contact_seconds": ep_f32[:, 4, :].contiguous(),
+        "opponent_contact_seconds": ep_f32[:, 5, :].contiguous(),
+        "travel_m": ep_f32[:, 6, :].contiguous(),
+    }
+    for i, name in enumerate(LEDGER):
+        out[f"ledger_{name}"] = ep_f32[:, 7 + i, :].contiguous()
+    out["kind"] = tags_i64[:, 0].contiguous()
+    out["advantaged_team"] = tags_i64[:, 1].contiguous()
+    out["lead_robot"] = tags_i64[:, 2].contiguous()
+    out["probe_knob"] = tags_i64[:, 3].contiguous()
+    out["probe_edge"] = tags_i64[:, 4].contiguous()
+    out["probe_revision"] = tags_i64[:, 5].contiguous()
+    out["knob_values"] = tags_f32[:, :n_params].contiguous()
+    out["opponent"] = tags_i64[:, 6].contiguous()
+    out["eval_difficulty"] = tags_f32[:, n_params].contiguous()
+    out["defense"] = defense
+    out["env_id"] = env_id
+    return out
 
 
 class TeamSoccerEnv:
@@ -181,31 +215,42 @@ class TeamSoccerEnv:
         floor_contact_penalty_per_second: float = 0.0,
         robot_contact_penalty_per_second: float = 0.0,
         robot_contact_doubling_seconds: float = math.inf,
+        use_compile: bool = True,
+        defer_episode_export: bool = False,
+        defer_finite_checks: bool = False,
+        contact_radius_scale: float = 0.85,
     ) -> None:
-        """``floor_contact_penalty``: reward taken from a robot each time a
-        part other than its feet touches down on the floor;
-        ``floor_contact_penalty_per_second``: taken per second while one
-        stays there (``_on_floor``); both 0 by default (no charge).
-        ``robot_contact_penalty_per_second``: taken per second from both
-        robots while two touch (``_touching``; 0 by default), doubled for
-        every ``robot_contact_doubling_seconds`` a robot has been in touch
-        (default never) up to ``ROBOT_CONTACT_MAX_PENALTY_PER_SECOND``.  The
-        contact time counts up while a robot touches another and back down
-        while it touches none, so a brief gap barely lowers it (stepping
-        apart for a tick clears nothing) and only as long apart as together
-        clears it."""
-
         self.scene = scene
         self.device = torch.device(scene.device)
         self.num_envs = int(scene.num_envs)
         self.robots = [scene.scene[name] for name in ROBOT_ASSETS]
         self.ball = scene.scene["ball"]
         self.link_contacts = [scene.scene[name] for name in CONTACT_SENSORS]
-        self.robot_contacts = [[scene.scene[name] for name in row] for row in ROBOT_CONTACT_SENSORS]
-        # The robot-robot force matrices come straight from PhysX where the
-        # sensors have a PhysX view (``fast_step.force_matrix_reader``); those
-        # sensors then leave the scene's update and reset loops, whose
-        # bookkeeping nothing reads any more.
+        self.defer_episode_export = bool(defer_episode_export)
+        self.defer_finite_checks = bool(defer_finite_checks)
+        self._pending_episodes_gpu: list[dict[str, torch.Tensor]] = []
+        self._pending_episodes_packed: list[tuple[torch.Tensor, ...]] = []
+        self._nonfinite_flag = torch.zeros((), dtype=torch.bool, device=self.device)
+
+        # Robot-robot filtered contact sensors are optional: when omitted
+        # (``TeamSoccerEnvCfg(full_sensors=False)``), robot-robot touches are
+        # computed from the broadphase-pruned 11-capsule Go2 Triton kernel.
+        has_physx_rc = True
+        robot_contacts: list[list[Any]] = []
+        for row in ROBOT_CONTACT_SENSORS:
+            sensors_row: list[Any] = []
+            for name in row:
+                try:
+                    sensors_row.append(scene.scene[name])
+                except KeyError:
+                    has_physx_rc = False
+                    break
+            if not has_physx_rc:
+                break
+            robot_contacts.append(sensors_row)
+        self.robot_contacts = robot_contacts if has_physx_rc else [[] for _ in ROBOT_CONTACT_SENSORS]
+        self._use_geom_robot_contacts = not has_physx_rc
+
         direct = [[force_matrix_reader(sensor) for sensor in row] for row in self.robot_contacts]
         self._robot_contact_reads = [
             [read or (lambda sensor=sensor: sensor.data.force_matrix_w) for read, sensor in zip(reads, row)]
@@ -221,14 +266,8 @@ class TeamSoccerEnv:
             scene.scene,
             [sensor for reads, row in zip(direct, self.robot_contacts) for read, sensor in zip(reads, row) if read],
         )
-        # The per-link sensors refresh every physics substep; where they are
-        # Isaac Lab contact sensors, without a host sync each time
-        # (``fast_step.sync_free_contact_refresh``).
         masked = [sync_free_contact_refresh(sensor) for sensor in self.link_contacts]
         self.sync_free_link_sensors = sum(masked)
-        # Right after a physics step every link sensor has just refreshed (it
-        # keeps a history, so it refreshes every substep) and nothing is due:
-        # its buffers are what ``data`` would return, without the refresh.
         self._link_data_after_physics = [
             (lambda sensor=sensor: sensor._data) if fresh else (lambda sensor=sensor: sensor.data)
             for sensor, fresh in zip(self.link_contacts, masked)
@@ -236,39 +275,188 @@ class TeamSoccerEnv:
         for robot in self.robots:
             if sorted(robot.body_names) != sorted(ROBOT_BODY_NAMES):
                 raise RuntimeError(f"robot bodies changed: {robot.body_names}")
-        # The sensors list links in their own order: each sensor's column of
-        # every link, in robot body order.
-        self.contact_columns = [
-            torch.tensor([list(sensor.body_names).index(name) for name in robot.body_names], device=self.device)
-            for sensor, robot in zip(self.link_contacts, self.robots)
-        ]
-        self.base_link = list(self.robots[0].body_names).index("base")
+
+        body_names = list(self.robots[0].body_names)
+        self._body_base_idx = body_names.index("base")
+        if all(list(sensor.body_names) == ["base"] for sensor in self.link_contacts):
+            self._base_only_sensors = True
+            self.contact_columns = [torch.tensor([0], device=self.device) for _ in self.link_contacts]
+            self.base_link = 0
+        else:
+            self._base_only_sensors = False
+            self.contact_columns = [
+                torch.tensor([list(sensor.body_names).index(name) for name in robot.body_names], device=self.device)
+                for sensor, robot in zip(self.link_contacts, self.robots)
+            ]
+            self.base_link = self._body_base_idx
+
+        self._cap_a, self._cap_b, self._cap_r = build_go2_capsule_tables(
+            body_names, self.device, scale=float(contact_radius_scale)
+        )
+
         self.step_dt = float(scene.step_dt)
         self.floor_contact_penalty = float(floor_contact_penalty)
         self.floor_contact_penalty_per_second = float(floor_contact_penalty_per_second)
         self.robot_contact_penalty_per_second = float(robot_contact_penalty_per_second)
         self.robot_contact_doubling_seconds = float(robot_contact_doubling_seconds)
-        # Per body (robot order): the height its origin counts as on the
-        # floor below; feet never (-inf).
         self.floor_link_height = torch.tensor(
             [
                 next((height for fragment, height in FLOOR_LINK_HEIGHT_M.items() if fragment in name), -math.inf)
-                for name in self.robots[0].body_names
+                for name in body_names
             ],
+            dtype=torch.float32,
             device=self.device,
-        )
+        ).contiguous()
         self.max_episode_length = round(episode_seconds / self.step_dt)
-        # ``ManagerBasedRLEnv.step`` without the managers the task never
-        # reads (``fast_step.SceneStep``), where that is provably the same.
-        # None: ``scene.step``, for the reason in ``scene_step_fallback``.
+        compile_on = bool(use_compile) and os.environ.get("ROBOT_SOCCER_COMPILE", "1") != "0"
         self._fast_scene_step, self.scene_step_fallback = SceneStep.attach(
-            scene, longest_episode_s=float(episode_seconds)
+            scene, longest_episode_s=float(episode_seconds), use_compile=compile_on
         )
+        self._fast_substep = self._fast_scene_step.substep_driver if self._fast_scene_step is not None else None
+        if self._fast_substep is not None and self._fast_substep.base_contact_views:
+            self._sensors_to_reset = [s for s in self._sensors_to_reset if s not in self.link_contacts]
+
+        self.reset_sampler = reset_sampler
+        self._fast_cpu_sampler: FastCPUADRSampler | None = None
+        if (
+            self._fast_substep is not None
+            and type(reset_sampler) is TeamADR
+            and os.environ.get("ROBOT_SOCCER_FAST_SAMPLER", "1") != "0"
+        ):
+            self._fast_cpu_sampler = FastCPUADRSampler(
+                reset_sampler, device="cpu", seed=int(getattr(scene.cfg, "seed", 0))
+            )
+        self._sampler_pool = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="team-start-sampler")
+            if isinstance(reset_sampler, TeamADR) and os.environ.get("ROBOT_SOCCER_SAMPLER_THREAD", "1") != "0"
+            else None
+        )
+
+        self.shaping = shaping
+        self.geometry = geometry
+        self.origins = scene.scene.env_origins.contiguous()
+        team = torch.tensor(ROBOT_TEAM, device=self.device)
+        self.is_red = team == 0
+        self.teammate = torch.tensor([1, 0, 3, 2], device=self.device)
+        self.opponents = torch.tensor([[2, 3], [2, 3], [0, 1], [0, 1]], device=self.device)
+        self._opp0 = torch.tensor([2, 2, 0, 0], dtype=torch.long, device=self.device)
+        self._opp1 = torch.tensor([3, 3, 1, 1], dtype=torch.long, device=self.device)
+        self.same_team = team[:, None] == team[None, :]
+
+        n = self.num_envs
+        self.red_goal_side = torch.ones(n, dtype=torch.long, device=self.device)
+        self.episode_length = torch.zeros(n, dtype=torch.long, device=self.device)
+
+        # Packed episode accumulators: 3 single-kernel index_fill_ on reset & 3 index_select on export.
+        self._ep_f32 = torch.zeros(n, 12, NUM_ROBOTS, dtype=torch.float32, device=self.device)
+        self.shaping_return = self._ep_f32[:, 0, :]
+        self.motion_cost = self._ep_f32[:, 1, :]
+        self.floor_seconds = self._ep_f32[:, 2, :]
+        self.contact_time = self._ep_f32[:, 3, :]
+        self.teammate_contact_seconds = self._ep_f32[:, 4, :]
+        self.opponent_contact_seconds = self._ep_f32[:, 5, :]
+        self.travel = self._ep_f32[:, 6, :]
+        self.ledger = {name: self._ep_f32[:, 7 + i, :] for i, name in enumerate(LEDGER)}
+        self.ledger_gamma = float(shaping.gamma)
+
+        self._ep_i64 = torch.zeros(n, 3, NUM_ROBOTS, dtype=torch.long, device=self.device)
+        self.falls = self._ep_i64[:, 0, :]
+        self.floor_touchdowns = self._ep_i64[:, 1, :]
+        self.robot_touches = self._ep_i64[:, 2, :]
+
+        self._ep_bool = torch.zeros(n, 4, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+        self.touched = self._ep_bool[:, 0, :]
+        self.down = self._ep_bool[:, 1, :]
+        self.on_floor = self._ep_bool[:, 2, :]
+        self.touching = self._ep_bool[:, 3, :]
+
+        # Packed reset tags when using FastCPUADRSampler (views stay exposed via self.reset_tags).
+        self._packed_tags = self._fast_cpu_sampler is not None
+        if self._packed_tags:
+            n_params = len(PARAMETERS)
+            self._tags_f32 = torch.zeros(n, n_params + 1, dtype=torch.float32, device=self.device)
+            self._tags_i64 = torch.zeros(n, 7, dtype=torch.long, device=self.device)
+            self._tags_bool = torch.zeros(n, dtype=torch.bool, device=self.device)
+            self.reset_tags: dict[str, torch.Tensor] = {
+                "kind": self._tags_i64[:, 0],
+                "advantaged_team": self._tags_i64[:, 1],
+                "lead_robot": self._tags_i64[:, 2],
+                "probe_knob": self._tags_i64[:, 3],
+                "probe_edge": self._tags_i64[:, 4],
+                "probe_revision": self._tags_i64[:, 5],
+                "knob_values": self._tags_f32[:, :n_params],
+                "opponent": self._tags_i64[:, 6],
+                "eval_difficulty": self._tags_f32[:, n_params],
+                "defense": self._tags_bool,
+            }
+        else:
+            self.reset_tags = {}
+        self._observation_clips = torch.zeros((), dtype=torch.long, device=self.device)
+
+        # Fast GPU state caches & compiled obs/post kernels (active when FastSubstepDriver is attached).
+        self._obs_noise_scale_33 = torch.tensor(PROPRIO_NOISE_SCALE_33, dtype=torch.float32, device=self.device)
+        self._enable_obs_noise = bool(
+            getattr(getattr(getattr(getattr(scene, "cfg", None), "observations", None), "policy", None), "enable_corruption", True)
+        )
+        if self._fast_substep is not None:
+            self._root_pos_w = torch.zeros(n, NUM_ROBOTS, 3, dtype=torch.float32, device=self.device)
+            self._root_quat_w = torch.zeros(n, NUM_ROBOTS, 4, dtype=torch.float32, device=self.device)
+            self._root_quat_w[..., 0] = 1.0
+            self._root_lin_vel_w = torch.zeros(n, NUM_ROBOTS, 3, dtype=torch.float32, device=self.device)
+            self._root_ang_vel_w = torch.zeros(n, NUM_ROBOTS, 3, dtype=torch.float32, device=self.device)
+            self._ball_pos_w = torch.zeros(n, 3, dtype=torch.float32, device=self.device)
+            self._ball_vel_w = torch.zeros(n, 3, dtype=torch.float32, device=self.device)
+            self._default_joint_pos = torch.stack([r.data.default_joint_pos for r in self.robots], dim=1).contiguous()
+            self._default_root_z = torch.stack([r.data.default_root_state[:, 2] for r in self.robots], dim=1).contiguous()
+            self._ball_default_root = self.ball.data.default_root_state.clone().contiguous()
+            self._before_xy = torch.zeros(n, NUM_ROBOTS, 2, dtype=torch.float32, device=self.device)
+            self._before_height = torch.zeros(n, NUM_ROBOTS, dtype=torch.float32, device=self.device)
+            self._before_up = torch.ones(n, NUM_ROBOTS, dtype=torch.float32, device=self.device)
+            self._before_ball_xy = torch.zeros(n, 2, dtype=torch.float32, device=self.device)
+            # Preallocated output buffers for the fused Triton geometry kernel.
+            self._near_ball_buf = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+            self._low_floor_buf = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+            self._close_bits_buf = torch.zeros(n, dtype=torch.uint8, device=self.device)
+            self._touch_mate_buf = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+            self._touch_opp_buf = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
+
+            # Preallocated pinned CPU staging buffers (eliminates per-tick cudaHostAlloc overhead).
+            self._pin_f32 = (
+                torch.empty((n, 14 + len(PARAMETERS) + 1), dtype=torch.float32, pin_memory=True)
+                if (self._packed_tags and self.device.type == "cuda")
+                else None
+            )
+            self._pin_i64 = (
+                torch.empty((n, 9), dtype=torch.long, pin_memory=True)
+                if (self._packed_tags and self.device.type == "cuda")
+                else None
+            )
+
+            if compile_on and self.device.type == "cuda":
+                self._observe_fn = torch.compile(compute_team_observation_eager, mode="default")
+                self._post_step_fused_fn = torch.compile(compute_post_step_fused_eager, mode="default")
+            else:
+                self._observe_fn = compute_team_observation_eager
+                self._post_step_fused_fn = compute_post_step_fused_eager
+        else:
+            self._observe_fn = None
+            self._post_step_fused_fn = None
+
         if self._fast_scene_step is not None or self.detached_sensors:
             step = self._fast_scene_step
+            sampler_desc = (
+                "fast-cpu-thread"
+                if (self._fast_cpu_sampler is not None and self._sampler_pool is not None)
+                else ("fast-cpu" if self._fast_cpu_sampler is not None else ("thread" if self._sampler_pool is not None else "inline"))
+            )
             print(
                 "[team_env] scene step: "
                 + ("stock (" + self.scene_step_fallback + ")" if step is None else "fast")
+                + (
+                    f", substep={'compiled' if self._fast_substep.compiled else 'eager'}"
+                    if self._fast_substep is not None
+                    else ""
+                )
                 + ("" if step is None else f", commands {'computed' if step.compute_commands else 'skipped (inert)'}")
                 + (
                     ""
@@ -280,63 +468,35 @@ class TeamSoccerEnv:
                         else f"skipped (RNG offset +{step.observation_offset})"
                     )
                 )
-                + f"; robot-robot contacts read from PhysX: {sum(read is not None for row in direct for read in row)}"
-                + f", sensors out of the scene loops: {self.detached_sensors}"
-                + f"; link sensors refreshed without host syncs: {self.sync_free_link_sensors}",
+                + f"; robot-robot contacts: {'capsules(Triton)' if self._use_geom_robot_contacts else f'PhysX({sum(read is not None for row in direct for read in row)})'}"
+                + f"; link sensors: {'base-only' if self._base_only_sensors else 'full'}"
+                + f"; sampler: {sampler_desc}"
+                + f"; defer_export={self.defer_episode_export}",
                 flush=True,
             )
-        self.reset_sampler = reset_sampler
-        # TeamADR draws starts on the host from its own generator and state,
-        # so it runs on a worker thread during the GPU side of each reset
-        # (``_reset_idx``); other samplers run inline, as they are, and so
-        # does TeamADR with ROBOT_SOCCER_SAMPLER_THREAD=0 (same results).
-        self._sampler_pool = (
-            concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="team-start-sampler")
-            if isinstance(reset_sampler, TeamADR) and os.environ.get("ROBOT_SOCCER_SAMPLER_THREAD", "1") != "0"
-            else None
-        )
-        self.shaping = shaping
-        self.geometry = geometry
-        self.origins = scene.scene.env_origins
-        team = torch.tensor(ROBOT_TEAM, device=self.device)
-        self.is_red = team == 0
-        # Each robot's teammate, and its two opponents.
-        self.teammate = torch.tensor([1, 0, 3, 2], device=self.device)
-        self.opponents = torch.tensor([[2, 3], [2, 3], [0, 1], [0, 1]], device=self.device)
-        self.same_team = team[:, None] == team[None, :]
 
-        n = self.num_envs
-        self.red_goal_side = torch.ones(n, dtype=torch.long, device=self.device)
-        self.episode_length = torch.zeros(n, dtype=torch.long, device=self.device)
-        self.touched = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
-        self.down = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
-        self.falls = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
-        self.shaping_return = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        self.motion_cost = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        self.on_floor = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
-        self.floor_touchdowns = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
-        self.floor_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        self.touching = torch.zeros(n, NUM_ROBOTS, dtype=torch.bool, device=self.device)
-        # Seconds in touch with another robot, less seconds apart since (>= 0).
-        self.contact_time = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        self.robot_touches = torch.zeros(n, NUM_ROBOTS, dtype=torch.long, device=self.device)
-        self.teammate_contact_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        self.opponent_contact_seconds = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        # How far each robot's base has walked this episode (statue robots: 0).
-        self.travel = torch.zeros(n, NUM_ROBOTS, device=self.device)
-        # Each robot's reward this episode split into its parts, every tick
-        # discounted to the episode's start with the shaping's per-tick
-        # gamma (the PPO discount): goal reward, shaping, and the charges
-        # (positive amounts taken) for touchdowns, time on the floor and
-        # robot contact.  Logged only (``LEDGER``); the reward is unchanged.
-        self.ledger_gamma = float(shaping.gamma)
-        self.ledger = {name: torch.zeros(n, NUM_ROBOTS, device=self.device) for name in LEDGER}
-        self.reset_tags: dict[str, torch.Tensor] = {}
-        # Robot-steps where the blow-up guard bit, since construction
-        # (``observation_clips``; counted on the device, read when logged).
-        self._observation_clips = torch.zeros((), dtype=torch.long, device=self.device)
         self._reset_idx(torch.arange(n, device=self.device))
-        self.observation = self._observe()
+        self.observation = self._observe_fast() if self._fast_substep is not None else self._observe()
+
+    def check_finite(self) -> None:
+        """Check deferred GPU finiteness flag once per iteration."""
+
+        if bool(self._nonfinite_flag):
+            self._nonfinite_flag.fill_(False)
+            raise RuntimeError("non-finite action, reward, or observation detected during rollout")
+
+    def drain_episodes(self) -> dict[str, torch.Tensor]:
+        """Copy all deferred finished episodes to CPU in one batched transfer."""
+
+        if self._pending_episodes_packed:
+            batches_p = self._pending_episodes_packed
+            self._pending_episodes_packed = []
+            return _packed_batches_to_cpu(batches_p)
+        if not self._pending_episodes_gpu:
+            return {}
+        batches = self._pending_episodes_gpu
+        self._pending_episodes_gpu = []
+        return _batches_to_cpu(batches)
 
     @property
     def observation_clips(self) -> int:
@@ -366,8 +526,6 @@ class TeamSoccerEnv:
     def _shaping_state(
         self, robot: dict[str, torch.Tensor], ball_xy: torch.Tensor, goal_xy: torch.Tensor | None = None
     ) -> ShapingState:
-        """``goal_xy``: ``_attacked_goal_xy()`` if already computed."""
-
         if goal_xy is None:
             goal_xy = self._attacked_goal_xy()
         return ShapingState(
@@ -380,13 +538,120 @@ class TeamSoccerEnv:
 
     # ------------------------------------------------------------------ reset
     def _draw_starts(self, ids: torch.Tensor) -> concurrent.futures.Future | None:
-        """Start drawing the next starts of environments ``ids`` on the
-        sampler's worker; None when the sampler runs inline (``_reset_idx``
-        then calls it)."""
-
         if self._sampler_pool is None or ids.numel() == 0:
             return None
         return self._sampler_pool.submit(self.reset_sampler, ids.cpu())
+
+    def _draw_starts_packed(self, ids_cpu: torch.Tensor) -> concurrent.futures.Future | None:
+        if (
+            self._fast_cpu_sampler is None
+            or self._sampler_pool is None
+            or ids_cpu.numel() <= 256
+        ):
+            return None
+        return self._sampler_pool.submit(self._fast_cpu_sampler.sample_packed, ids_cpu, pin_memory=False)
+
+    def _reset_idx_fast(
+        self,
+        ids: torch.Tensor,
+        pending_packed: concurrent.futures.Future | None = None,
+        ids_cpu: torch.Tensor | None = None,
+    ) -> None:
+        """Zero-clone partial PhysX reset with packed pinned-memory H2D transfer."""
+
+        driver = self._fast_substep
+        assert driver is not None
+        count = int(ids.numel())
+        if pending_packed is None and self._fast_cpu_sampler is not None:
+            if ids_cpu is None:
+                ids_cpu = ids.cpu()
+            if self._sampler_pool is not None and count > 256:
+                pending_packed = self._draw_starts_packed(ids_cpu)
+
+        try:
+            with timing.section("env.reset.scene"):
+                driver.reset_buffers(ids)
+                self._clear_episodes(ids)
+        except BaseException:
+            if pending_packed is not None:
+                concurrent.futures.wait([pending_packed])
+            raise
+
+        with timing.section("env.reset.sampler"):
+            if self._fast_cpu_sampler is not None:
+                if pending_packed is not None:
+                    f32_cpu, i64_cpu = pending_packed.result()
+                else:
+                    assert ids_cpu is not None
+                    f32_cpu, i64_cpu = self._fast_cpu_sampler.sample_packed(ids_cpu, pin_memory=False)
+                if self._pin_f32 is not None and self._pin_i64 is not None:
+                    pf = self._pin_f32[:count]
+                    pi = self._pin_i64[:count]
+                    pf.copy_(f32_cpu)
+                    pi.copy_(i64_cpu)
+                    f32 = pf.to(self.device, non_blocking=True)
+                    i64 = pi.to(self.device, non_blocking=True)
+                else:
+                    f32 = f32_cpu.to(self.device)
+                    i64 = i64_cpu.to(self.device)
+                robot_xy = f32[:, 0:8].view(count, NUM_ROBOTS, 2)
+                robot_yaw = f32[:, 8:12]
+                ball_xy = f32[:, 12:14]
+                self._tags_f32.index_copy_(0, ids, f32[:, 14:])
+                self.red_goal_side.index_copy_(0, ids, i64[:, 0])
+                self._tags_i64.index_copy_(0, ids, i64[:, 1:8])
+                self._tags_bool.index_copy_(0, ids, i64[:, 8].bool())
+            else:
+                start = self.reset_sampler(ids)
+                robot_xy = start.robot_xy.to(self.device)
+                robot_yaw = start.robot_yaw.to(self.device)
+                ball_xy = start.ball_xy.to(self.device)
+                self.red_goal_side.index_copy_(0, ids, start.red_goal_side.to(self.device))
+                for name, value in start.tags.items():
+                    if name not in self.reset_tags:
+                        self.reset_tags[name] = torch.zeros(
+                            (self.num_envs, *value.shape[1:]), dtype=value.dtype, device=self.device
+                        )
+                    self.reset_tags[name].index_copy_(0, ids, value.to(self.device))
+
+        ids_i32 = ids.to(dtype=torch.int32)
+        origins = self.origins.index_select(0, ids)
+        half_yaw = robot_yaw * 0.5
+        cos_h = torch.cos(half_yaw)
+        sin_h = torch.sin(half_yaw)
+        zeros_m4 = torch.zeros_like(cos_h)
+        r_px = origins[:, None, 0] + robot_xy[..., 0]
+        r_py = origins[:, None, 1] + robot_xy[..., 1]
+        r_pz = origins[:, None, 2] + self._default_root_z.index_select(0, ids)
+        r_pos = torch.stack((r_px, r_py, r_pz), dim=-1)
+        r_quat_wxyz = torch.stack((cos_h, zeros_m4, zeros_m4, sin_h), dim=-1)
+        r_pose_xyzw = torch.stack((r_px, r_py, r_pz, zeros_m4, zeros_m4, sin_h, cos_h), dim=-1)
+
+        for i, view in enumerate(driver.robot_views):
+            view.set_dof_positions(driver.reset_q[i], indices=ids_i32)
+            view.set_dof_velocities(driver.reset_dq[i], indices=ids_i32)
+            view.set_root_velocities(driver.reset_vel[i], indices=ids_i32)
+            pbuf = driver.reset_pose_xyzw[i]
+            pbuf.index_copy_(0, ids, r_pose_xyzw[:, i])
+            view.set_root_transforms(pbuf, indices=ids_i32)
+
+        self._root_pos_w.index_copy_(0, ids, r_pos)
+        self._root_quat_w.index_copy_(0, ids, r_quat_wxyz)
+        self._root_lin_vel_w.index_fill_(0, ids, 0.0)
+        self._root_ang_vel_w.index_fill_(0, ids, 0.0)
+        driver.last_joint_pos.index_copy_(0, ids, self._default_joint_pos.index_select(0, ids))
+        driver.last_joint_vel.index_fill_(0, ids, 0.0)
+
+        bdef = self._ball_default_root.index_select(0, ids)
+        b_pos = torch.stack(
+            (origins[:, 0] + ball_xy[:, 0], origins[:, 1] + ball_xy[:, 1], origins[:, 2] + bdef[:, 2]), dim=-1
+        )
+        b_pose_xyzw = torch.cat((b_pos, bdef[:, 4:7], bdef[:, 3:4]), dim=-1)
+        driver.reset_ball_pose_xyzw.index_copy_(0, ids, b_pose_xyzw)
+        driver.ball_view.set_transforms(driver.reset_ball_pose_xyzw, indices=ids_i32)
+        driver.ball_view.set_velocities(driver.reset_ball_vel, indices=ids_i32)
+        self._ball_pos_w.index_copy_(0, ids, b_pos)
+        self._ball_vel_w.index_fill_(0, ids, 0.0)
 
     def _reset_idx(self, env_ids: torch.Tensor, pending: concurrent.futures.Future | None = None) -> None:
         """New episodes in environments ``env_ids``.  ``pending``: their
@@ -396,11 +661,9 @@ class TeamSoccerEnv:
         count = int(ids.numel())
         if count == 0:
             return
-        # A TeamADR sampler works on the host (its own generator, its own
-        # state) on a worker thread while this thread launches the GPU side
-        # of the reset: Isaac Lab's reset, then this environment's counters
-        # and sensors, none of which it reads or writes.  The PhysX writes
-        # below keep their order.
+        if self._fast_substep is not None and pending is None:
+            self._reset_idx_fast(ids)
+            return
         if pending is None:
             pending = self._draw_starts(ids)
         try:
@@ -440,35 +703,62 @@ class TeamSoccerEnv:
             self.reset_tags[name][ids] = value.to(self.device)
 
     def _clear_episodes(self, ids: torch.Tensor) -> None:
-        """Zero the per-episode counters of environments ``ids`` and reset
-        their sensors (before the new start is written: nothing reads the
-        sensors in between)."""
+        """Zero per-episode counters of ``ids`` in 4 bulk index_fill_ ops and reset sensors."""
 
-        self.episode_length[ids] = 0
-        self.touched[ids] = False
-        self.down[ids] = False
-        self.falls[ids] = 0
-        self.shaping_return[ids] = 0.0
-        self.motion_cost[ids] = 0.0
-        self.on_floor[ids] = False
-        self.floor_touchdowns[ids] = 0
-        self.floor_seconds[ids] = 0.0
-        self.touching[ids] = False
-        self.contact_time[ids] = 0.0
-        self.robot_touches[ids] = 0
-        self.teammate_contact_seconds[ids] = 0.0
-        self.opponent_contact_seconds[ids] = 0.0
-        self.travel[ids] = 0.0
-        for value in self.ledger.values():
-            value[ids] = 0.0
-        # Sensors reset after Isaac Lab's reset: reading sensor data after it
-        # would restore the previous episode's terminal contacts.
-        # Robot-robot sensors read straight from PhysX have no buffers to
-        # reset.
+        self.episode_length.index_fill_(0, ids, 0)
+        self._ep_f32.index_fill_(0, ids, 0.0)
+        self._ep_i64.index_fill_(0, ids, 0)
+        self._ep_bool.index_fill_(0, ids, False)
         for sensor in self._sensors_to_reset:
             sensor.reset(ids)
 
     # ------------------------------------------------------------ observation
+    def _observe_fast(self) -> torch.Tensor:
+        """Fused GPU observation computation (replaces ObservationManager + build_entity_observation)."""
+
+        driver = self._fast_substep
+        assert driver is not None and self._observe_fn is not None
+        noise_u = (
+            torch.rand((self.num_envs, NUM_ROBOTS, 33), device=self.device, dtype=torch.float32)
+            if self._enable_obs_noise
+            else None
+        )
+        obs, clips_delta, nonfinite, r_xy, r_h, r_up, b_xy = self._observe_fn(
+            self._root_pos_w,
+            self._root_quat_w,
+            self._root_lin_vel_w,
+            self._root_ang_vel_w,
+            driver.last_joint_pos,
+            driver.last_joint_vel,
+            self._default_joint_pos,
+            driver.last_action,
+            self._ball_pos_w,
+            self._ball_vel_w,
+            self.origins,
+            self.red_goal_side,
+            self.episode_length,
+            self.touched,
+            noise_u,
+            self._obs_noise_scale_33,
+            self.is_red,
+            self.teammate,
+            self._opp0,
+            self._opp1,
+            float(self.geometry.field_half_length),
+            float(self.geometry.field_half_width),
+            float(self.max_episode_length),
+        )
+        self._observation_clips += clips_delta
+        self._before_xy.copy_(r_xy)
+        self._before_height.copy_(r_h)
+        self._before_up.copy_(r_up)
+        self._before_ball_xy.copy_(b_xy)
+        if self.defer_finite_checks:
+            self._nonfinite_flag |= nonfinite
+        elif bool(nonfinite):
+            raise RuntimeError("Policy observation contains a non-finite value.")
+        return obs
+
     def _observe(self) -> torch.Tensor:
         groups = self.scene.observation_manager.compute()
         proprio = torch.stack([groups[name] for name in OBSERVATION_GROUPS], dim=1)
@@ -477,8 +767,7 @@ class TeamSoccerEnv:
         velocity = torch.stack([robot.data.root_lin_vel_w for robot in self.robots], dim=1)
         quaternion = torch.stack([robot.data.root_quat_w for robot in self.robots], dim=1)
         yaw = yaw_from_quaternion_wxyz(quaternion.reshape(-1, 4)).reshape(n, NUM_ROBOTS)
-        # Opponents of each robot, nearest first.
-        opponent_position = position[:, self.opponents]  # [N,4,2,3]
+        opponent_position = position[:, self.opponents]
         opponent_velocity = velocity[:, self.opponents]
         distance = torch.linalg.vector_norm(opponent_position[..., :2] - position[:, :, None, :2], dim=-1)
         order = distance.argsort(dim=2)
@@ -524,14 +813,205 @@ class TeamSoccerEnv:
         return observation.clamp(-OBSERVATION_LIMIT, OBSERVATION_LIMIT)
 
     # ------------------------------------------------------------------- step
+    def _step_fast(self, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """Fused GPU step path (FastSubstepDriver + Triton geometry + compiled post/obs + overlapped CPU sampler)."""
+
+        driver = self._fast_substep
+        assert driver is not None and self._post_step_fused_fn is not None
+        n = self.num_envs
+        if actions.shape != (n, NUM_ROBOTS, 12):
+            raise RuntimeError("actions must be finite [N,4,12]")
+        if self.defer_finite_checks:
+            self._nonfinite_flag |= ~torch.isfinite(actions).all()
+        elif not bool(torch.isfinite(actions).all()):
+            raise RuntimeError("actions must be finite [N,4,12]")
+
+        with timing.section("env.physics"):
+            driver.step(actions)
+        self.episode_length += 1
+
+        with timing.section("env.post"):
+            v0, v1, v2, v3 = driver.robot_views
+            rv0 = v0.get_root_velocities()
+            rv1 = v1.get_root_velocities()
+            rv2 = v2.get_root_velocities()
+            rv3 = v3.get_root_velocities()
+            lt0 = v0.get_link_transforms()
+            lt1 = v1.get_link_transforms()
+            lt2 = v2.get_link_transforms()
+            lt3 = v3.get_link_transforms()
+            bidx = self._body_base_idx
+            t0 = lt0[:, bidx, :]
+            t1 = lt1[:, bidx, :]
+            t2 = lt2[:, bidx, :]
+            t3 = lt3[:, bidx, :]
+            bt = driver.ball_view.get_transforms()
+            bv = driver.ball_view.get_velocities()
+
+            near_ball, low_floor, touching_mate, touching_opp = link_geometry_signals(
+                lt0,
+                lt1,
+                lt2,
+                lt3,
+                bt[:, :3],
+                self.origins,
+                self.floor_link_height,
+                self._cap_a,
+                self._cap_b,
+                self._cap_r,
+                base_idx=self._body_base_idx,
+                compute_robot_contacts=self._use_geom_robot_contacts,
+                out_near=self._near_ball_buf,
+                out_low=self._low_floor_buf,
+                out_close=self._close_bits_buf,
+                out_mate=self._touch_mate_buf,
+                out_opp=self._touch_opp_buf,
+            )
+            if not self._use_geom_robot_contacts:
+                touching_mate, touching_opp = self._touching()
+
+            w = self.shaping.weights
+            reward, done, red_goal, blue_goal, boundary, timeout, reward_nonfinite = self._post_step_fused_fn(
+                t0,
+                t1,
+                t2,
+                t3,
+                rv0,
+                rv1,
+                rv2,
+                rv3,
+                bt,
+                bv,
+                self._before_xy,
+                self._before_height,
+                self._before_up,
+                self._before_ball_xy,
+                near_ball,
+                low_floor,
+                touching_mate,
+                touching_opp,
+                self.origins,
+                driver.base_max_force_sq_4n,
+                driver.last_applied_torque,
+                driver.last_joint_acc,
+                driver.last_action,
+                driver.prev_action,
+                self.red_goal_side,
+                self.episode_length,
+                self.is_red,
+                self._root_pos_w,
+                self._root_quat_w,
+                self._root_lin_vel_w,
+                self._root_ang_vel_w,
+                self._ball_pos_w,
+                self._ball_vel_w,
+                self._ep_f32,
+                self._ep_i64,
+                self._ep_bool,
+                self.step_dt,
+                self.max_episode_length,
+                self.shaping.gamma,
+                w.ball_goal,
+                w.robot_ball,
+                w.base_height,
+                w.upright,
+                w.nominal_base_height_m,
+                self.floor_contact_penalty,
+                self.floor_contact_penalty_per_second,
+                self.robot_contact_penalty_per_second,
+                self.robot_contact_doubling_seconds,
+            )
+            if self.defer_finite_checks:
+                self._nonfinite_flag |= reward_nonfinite
+            elif bool(reward_nonfinite):
+                raise RuntimeError("non-finite reward")
+
+        done_ids = torch.nonzero(done).flatten()
+        episodes: dict[str, torch.Tensor] = {}
+        if done_ids.numel():
+            done_ids_cpu = done_ids.cpu() if self._fast_cpu_sampler is not None else None
+            pending_packed = (
+                self._draw_starts_packed(done_ids_cpu) if (done_ids_cpu is not None) else None
+            )
+            try:
+                if self.defer_episode_export and self._packed_tags:
+                    with timing.section("env.episodes_cpu"):
+                        outcomes_b = torch.stack(
+                            (
+                                red_goal.index_select(0, done_ids),
+                                blue_goal.index_select(0, done_ids),
+                                boundary.index_select(0, done_ids),
+                                timeout.index_select(0, done_ids),
+                            ),
+                            dim=1,
+                        )
+                        self._pending_episodes_packed.append(
+                            (
+                                done_ids,
+                                outcomes_b,
+                                self.episode_length.index_select(0, done_ids),
+                                self._ep_f32.index_select(0, done_ids),
+                                self._ep_i64.index_select(0, done_ids),
+                                self.touched.index_select(0, done_ids),
+                                self._tags_f32.index_select(0, done_ids),
+                                self._tags_i64.index_select(0, done_ids),
+                                self._tags_bool.index_select(0, done_ids),
+                            )
+                        )
+                else:
+                    outcome = torch.full_like(done, OUTCOMES.index("timeout"), dtype=torch.long)
+                    outcome = torch.where(boundary, OUTCOMES.index("boundary"), outcome)
+                    outcome = torch.where(blue_goal, OUTCOMES.index("blue_goal"), outcome)
+                    outcome = torch.where(red_goal, OUTCOMES.index("red_goal"), outcome)
+                    columns = {
+                        "outcome": outcome,
+                        "red_goal": red_goal,
+                        "blue_goal": blue_goal,
+                        "boundary": boundary,
+                        "timeout": timeout,
+                        "episode_steps": self.episode_length,
+                        "touched": self.touched,
+                        "falls": self.falls,
+                        "shaping_return": self.shaping_return,
+                        "motion_cost": self.motion_cost,
+                        "floor_touchdowns": self.floor_touchdowns,
+                        "floor_seconds": self.floor_seconds,
+                        "robot_touches": self.robot_touches,
+                        "teammate_contact_seconds": self.teammate_contact_seconds,
+                        "opponent_contact_seconds": self.opponent_contact_seconds,
+                        "travel_m": self.travel,
+                        **{f"ledger_{name}": value for name, value in self.ledger.items()},
+                        **self.reset_tags,
+                    }
+                    if self.defer_episode_export:
+                        with timing.section("env.episodes_cpu"):
+                            ep_gpu = _slice_columns_gpu(columns, done_ids)
+                            ep_gpu["env_id"] = done_ids
+                            self._pending_episodes_gpu.append(ep_gpu)
+                    else:
+                        with timing.section("env.episodes_cpu"):
+                            episodes = rows_to_cpu(columns, done_ids)
+                            episodes["env_id"] = done_ids.detach().cpu()
+                with timing.section("env.reset"):
+                    self._reset_idx_fast(done_ids, pending_packed, ids_cpu=done_ids_cpu)
+            except BaseException:
+                if pending_packed is not None:
+                    concurrent.futures.wait([pending_packed])
+                raise
+
+        with timing.section("env.observe"):
+            self.observation = self._observe_fast()
+        return self.observation, reward, done, {"episodes": episodes}
+
     @torch.inference_mode(False)
     def step(self, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+        if self._fast_substep is not None:
+            return self._step_fast(actions)
         n = self.num_envs
         if actions.shape != (n, NUM_ROBOTS, 12) or not bool(torch.isfinite(actions).all()):
             raise RuntimeError("actions must be finite [N,4,12]")
         before_robot = self._robot_state()
         before_ball = self.ball.data.root_pos_w[:, :2] - self.origins[:, :2]
-        # The goals change only at resets, after the shaping.
         goal_xy = self._attacked_goal_xy()
         before = self._shaping_state(before_robot, before_ball, goal_xy)
 
@@ -549,7 +1029,7 @@ class TeamSoccerEnv:
         link_forces = self._link_forces([read() for read in self._link_data_after_physics])
         down = torch.linalg.vector_norm(link_forces[:, :, self.base_link], dim=-1) > BASE_FALL_FORCE_THRESHOLD_N
         self.falls += (down & ~self.down).long()
-        self.down = down
+        self.down.copy_(down)
 
         in_mouth = ball_xy[:, 1].abs() <= TERMINAL_GOAL_HALF_WIDTH_M
         red_x = self.red_goal_side.float() * ball_xy[:, 0]
@@ -563,9 +1043,6 @@ class TeamSoccerEnv:
         blue_goal = (red_x <= -GOAL_CENTER_X_M) & in_mouth & ~boundary
         timeout = (self.episode_length >= self.max_episode_length) & ~(red_goal | blue_goal | boundary)
         done = red_goal | blue_goal | boundary | timeout
-        # Which environments finished is known here: the start sampler draws
-        # their next starts on its worker (``_draw_starts``) while the rest of
-        # the tick is computed, until ``_reset_idx`` writes them.
         done_ids = torch.nonzero(done).flatten()
         pending = self._draw_starts(done_ids)
         try:
@@ -576,7 +1053,7 @@ class TeamSoccerEnv:
             goal_reward = torch.where(self.is_red[None, :], red_score[:, None], -red_score[:, None])
             on_floor = self._on_floor(after_robot["up"])
             touchdown = on_floor & ~self.on_floor
-            self.on_floor = on_floor
+            self.on_floor.copy_(on_floor)
             self.floor_touchdowns += touchdown.long()
             self.floor_seconds += self.step_dt * on_floor.float()
             floor_charge = (
@@ -586,7 +1063,7 @@ class TeamSoccerEnv:
             touching_teammate, touching_opponent = self._touching()
             touching = touching_teammate | touching_opponent
             touch = touching & ~self.touching
-            self.touching = touching
+            self.touching.copy_(touching)
             self.robot_touches += touch.long()
             self.teammate_contact_seconds += self.step_dt * touching_teammate.float()
             self.opponent_contact_seconds += self.step_dt * touching_opponent.float()
@@ -594,14 +1071,12 @@ class TeamSoccerEnv:
                 self.contact_time / self.robot_contact_doubling_seconds
             )
             contact_charge = self.step_dt * touching.float() * rate.clamp(max=ROBOT_CONTACT_MAX_PENALTY_PER_SECOND)
-            self.contact_time = (self.contact_time + torch.where(touching, self.step_dt, -self.step_dt)).clamp(min=0.0)
+            self.contact_time.copy_((self.contact_time + torch.where(touching, self.step_dt, -self.step_dt)).clamp(min=0.0))
             reward = goal_reward + shaping - floor_charge - contact_charge
             if not bool(torch.isfinite(reward).all()):
                 raise RuntimeError("non-finite reward")
             self.shaping_return += shaping
             self.motion_cost += self._motion_cost()
-            # This tick's parts, discounted to the episode's start (tick t of the
-            # episode by gamma^(t-1)).
             discount = (self.ledger_gamma ** (self.episode_length - 1).float())[:, None]
             for name, part in (
                 ("goal", goal_reward),
@@ -660,26 +1135,9 @@ class TeamSoccerEnv:
         tick_gamma: float,
         every_tick: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[dict[str, torch.Tensor]]]:
-        """One policy decision: ``actions`` held for ``ticks`` calls of
-        ``step`` (so goals, stoppages and the floor charge are still judged
-        every tick, however slowly the policy acts).  This is how a policy
-        below the native tick rate runs; ``step`` alone is one tick.
-
-        ``every_tick(action, observation)`` runs before each tick and may
-        overwrite rows of ``action`` in place: robots that act at the tick
-        rate (a frozen 50 Hz opponent against a slower learner).
-
-        Returns the observation after the last tick, each robot's reward,
-        whether each environment finished an episode during the decision,
-        and the records of every episode finished.  The reward adds up the
-        ticks with discount ``tick_gamma`` (which must be the discount of the
-        environment's shaping), so the shaping telescopes to gamma^ticks
-        Phi(s') - Phi(s): potential-based for a PPO discounting one decision
-        by ``tick_gamma ** ticks``.  An environment that finishes an episode
-        ends its transition there: the rest of the decision's ticks start the
-        next episode with every robot standing (zero action, not the old
-        episode's action), and their rewards are not counted."""
-
+        if ticks == 1 and every_tick is None and self._fast_substep is not None:
+            observation, reward, done, extras = self.step(actions)
+            return observation, reward, done, ([extras["episodes"]] if extras["episodes"] else [])
         action = actions.clone()
         observation = self.observation
         total = torch.zeros(self.num_envs, NUM_ROBOTS, device=self.device)
@@ -699,20 +1157,9 @@ class TeamSoccerEnv:
         return observation, total, finished, records
 
     def link_contact_forces(self) -> torch.Tensor:
-        """``[N,4,L,3]`` the net contact force (world frame, newtons) on each
-        link of each robot, links in robot body order: of the physics
-        substeps of the last step, the one where that link's force was
-        largest.  Net means summed over everything the link touches (floor,
-        ball, robots), so it says that a link was hit, not by what
-        (``robot_contact_forces`` names robots).  The base's is the fall
-        signal.  Zero right after a reset.  Public for recordings
-        (``scripts/record_team.py``)."""
-
         return self._link_forces([sensor.data for sensor in self.link_contacts])
 
     def _link_forces(self, sensor_data: list[Any]) -> torch.Tensor:
-        """``link_contact_forces`` from each link sensor's data."""
-
         forces = []
         for data, columns in zip(sensor_data, self.contact_columns):
             history = data.net_forces_w_history[:, :, columns]
@@ -721,13 +1168,6 @@ class TeamSoccerEnv:
         return torch.stack(forces, dim=1)
 
     def _near_ball(self) -> torch.Tensor:
-        """``[N,4]`` whether each robot touches the ball, from geometry: the
-        ball's centre within ``TOUCH_DISTANCE_M`` of one of the robot's body
-        origins.  Every Go2 link is within about 0.11 m of a link origin
-        (mid-calf or mid-thigh to the knee, the base's sides to its centre or
-        a hip), so a touching ball (radius 0.11 m) is about 0.16-0.17 m from
-        one; balls a few centimetres short of a surface also count."""
-
         ball = self.ball.data.root_pos_w[:, None, :]
         return torch.stack(
             [
@@ -738,27 +1178,11 @@ class TeamSoccerEnv:
         )
 
     def _on_floor(self, up_z: torch.Tensor) -> torch.Tensor:
-        """``[N,4]`` whether each robot has a part other than its feet on
-        the floor, from geometry: tilted past ``FLOOR_TILT_UP_Z`` or a
-        link's origin below its ``FLOOR_LINK_HEIGHT_M``.  Unlike the base
-        contact sensors behind the ``falls`` count, this sees knees and
-        shins, and ignores bumps into other robots or the ball.  ``up_z``:
-        ``[N,4]`` the world-z of each base's up axis now
-        (``_robot_state()["up"]``)."""
-
         height = torch.stack([robot.data.body_pos_w[..., 2] for robot in self.robots], dim=1)
         low = (height - self.origins[:, None, None, 2] < self.floor_link_height).any(dim=2)
         return low | (up_z < FLOOR_TILT_UP_Z)
 
     def robot_contact_forces(self) -> torch.Tensor:
-        """``[N,4,4]`` the largest contact force (newtons) between any link
-        of one robot and any link of another at the last physics substep of
-        the last step, from the robot-robot contact sensors: symmetric, zero
-        on the diagonal and wherever two robots do not touch.  Unlike
-        ``link_contact_forces`` (net force per link, from anything), this
-        names the other robot.  Public for recordings
-        (``scripts/record_team.py``)."""
-
         links = len(ROBOT_BODY_NAMES)
         forces = torch.zeros(self.num_envs, NUM_ROBOTS, NUM_ROBOTS, device=self.device)
         for robot, row in enumerate(self.robot_contacts):
@@ -771,26 +1195,25 @@ class TeamSoccerEnv:
         return forces + forces.transpose(1, 2)
 
     def _touching(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """``[N,4]`` whether each robot touches its teammate, and whether it
-        touches an opponent, this step: any contact force between one of its
-        links and one of the other robot's (``robot_contact_forces``), feet
-        included; both robots of a pair touch.  Physics alone decides, so a
-        link pressed on the floor or the ball next to a robot is no touch and
-        two bodies pressed together are one wherever their link origins
-        are."""
-
+        if self._use_geom_robot_contacts:
+            body_pos = torch.stack([robot.data.body_pos_w for robot in self.robots], dim=1)
+            return compute_capsule_touching_eager(
+                body_pos, self._cap_a, self._cap_b, self._cap_r, base_idx=self._body_base_idx
+            )
         touching = self.robot_contact_forces() > 0.0
         return (touching & self.same_team).any(dim=2), (touching & ~self.same_team).any(dim=2)
 
     def _motion_cost(self) -> torch.Tensor:
-        """``[N,4]`` what the stock Go2 motion regularizers would have
-        charged each robot for the last step (positive; logged only, not
-        part of the reward)."""
-
-        manager = self.scene.action_manager
-        rate = (manager.action - manager.prev_action).reshape(self.num_envs, NUM_ROBOTS, 12).square().sum(dim=2)
-        torque = torch.stack([robot.data.applied_torque.square().sum(dim=1) for robot in self.robots], dim=1)
-        acceleration = torch.stack([robot.data.joint_acc.square().sum(dim=1) for robot in self.robots], dim=1)
+        if self._fast_substep is not None:
+            d = self._fast_substep
+            rate = (d.last_action - d.prev_action).square().sum(dim=2)
+            torque = d.last_applied_torque.square().sum(dim=2)
+            acceleration = d.last_joint_acc.square().sum(dim=2)
+        else:
+            manager = self.scene.action_manager
+            rate = (manager.action - manager.prev_action).reshape(self.num_envs, NUM_ROBOTS, 12).square().sum(dim=2)
+            torque = torch.stack([robot.data.applied_torque.square().sum(dim=1) for robot in self.robots], dim=1)
+            acceleration = torch.stack([robot.data.joint_acc.square().sum(dim=1) for robot in self.robots], dim=1)
         return self.step_dt * (
             TORQUE_WEIGHT * torque + JOINT_ACCELERATION_WEIGHT * acceleration + ACTION_RATE_WEIGHT * rate
         )

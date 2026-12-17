@@ -207,6 +207,48 @@ def _parser() -> argparse.ArgumentParser:
         default=True,
         help="keep a tiny kernel running beside training so the GPU never reads idle (gpu_heartbeat)",
     )
+    parser.add_argument(
+        "--full-sensors",
+        action="store_true",
+        default=False,
+        help="keep all 57 filtered PhysX robot-robot contact sensors and 4x19 link sensors (slower startup/step)",
+    )
+    parser.add_argument(
+        "--fast-physx",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="disable unused global CCD & stabilization and match ball solver iterations (4/0) to robots",
+    )
+    parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="torch.compile actuator, observation, post-step, and PPO kernels on CUDA",
+    )
+    parser.add_argument(
+        "--bf16",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="use bfloat16 autocast for PPO policy/value forward passes on CUDA",
+    )
+    parser.add_argument(
+        "--defer-episode-export",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="batch finished-episode GPU->CPU transfers once per iteration instead of once per tick",
+    )
+    parser.add_argument(
+        "--simplify-colliders",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="replace Go2's 17 convex-hull Cylinder colliders with 9 matching analytical Capsule/Sphere primitives",
+    )
+    parser.add_argument(
+        "--physx-solver",
+        choices=("tgs", "pgs"),
+        default="tgs",
+        help="PhysX solver type (tgs=1 default, pgs=0 faster projected Gauss-Seidel)",
+    )
     return parser
 
 
@@ -380,6 +422,7 @@ def summarize(episodes: Mapping[str, Any], step_dt: float) -> dict[str, Any]:
 
 def run(args: argparse.Namespace) -> int:
     import torch
+    import torch.distributed as dist
     from rsl_rl.runners import OnPolicyRunner
     from tensordict import TensorDict
 
@@ -395,6 +438,35 @@ def run(args: argparse.Namespace) -> int:
     from .team_env import SINGLE_ROBOT_OPPONENT_COLUMNS, TEAM_OBSERVATION_DIM, TICK_HZ, TeamSoccerEnv
     from .team_env_cfg import team_soccer_env_cfg
 
+    if str(args.device).startswith("cuda") and torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        # Keep tiny CPU ops (ADR start sampler, metrics) single-threaded to avoid
+        # 16-64 core OpenMP thread-pool spin-up stalls on large Xeon nodes.
+        if os.environ.get("ROBOT_SOCCER_CPU_THREADS", "1") != "0":
+            torch.set_num_threads(int(os.environ.get("ROBOT_SOCCER_CPU_THREADS", "1")))
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
+    is_main = rank == 0
+    dist_backend = ""
+    if world_size > 1:
+        gpu_count = torch.cuda.device_count() if str(args.device).startswith("cuda") else 0
+        # Use NCCL when each local worker owns a distinct GPU; use Gloo when
+        # multiple workers share a GPU (e.g., via CUDA MPS to fill PhysX SM gaps).
+        if gpu_count >= local_world_size and str(args.device).startswith("cuda"):
+            dist_backend = "nccl"
+            torch.cuda.set_device(local_rank)
+        else:
+            dist_backend = "gloo"
+            if str(args.device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.set_device(torch.device(args.device))
+        if not dist.is_initialized():
+            dist.init_process_group(backend=dist_backend)
+
     if TICK_HZ % args.policy_hz:
         raise ValueError(f"--policy-hz must divide the {TICK_HZ} Hz tick rate")
     ticks = TICK_HZ // args.policy_hz
@@ -406,10 +478,17 @@ def run(args: argparse.Namespace) -> int:
         checkpoint_interval=args.checkpoint_interval,
     )
     settings = dataclasses.replace(settings, gamma=args.gamma**ticks, lam=args.lam**ticks)
-    num_envs = args.num_envs
-    versus = num_envs // 4 if args.num_versus_best_envs is None else args.num_versus_best_envs
-    eval_envs = num_envs // 4 if args.num_eval_envs is None else args.num_eval_envs
-    selfplay = num_envs - versus - eval_envs
+    total_num_envs = args.num_envs
+    total_versus = total_num_envs // 4 if args.num_versus_best_envs is None else args.num_versus_best_envs
+    total_eval = total_num_envs // 4 if args.num_eval_envs is None else args.num_eval_envs
+    total_selfplay = total_num_envs - total_versus - total_eval
+    if world_size > 1:
+        if any(v % world_size != 0 for v in (total_num_envs, total_versus, total_eval, total_selfplay)):
+            raise ValueError(f"num_envs/versus/eval/selfplay must be divisible by WORLD_SIZE={world_size}")
+    num_envs = total_num_envs // world_size
+    versus = total_versus // world_size
+    eval_envs = total_eval // world_size
+    selfplay = total_selfplay // world_size
     if min(versus, selfplay, eval_envs) < 1:
         raise ValueError("every kind of slot needs at least one environment")
     if args.eval_lag_iterations % args.snapshot_interval:
@@ -417,10 +496,11 @@ def run(args: argparse.Namespace) -> int:
     learner_rows = 4 * selfplay + 2 * (versus + eval_envs)
     if learner_rows % settings.num_mini_batches:
         raise ValueError("learner rows must divide into the mini-batches")
-    output = prepare_output_directory(args.output_dir)
+    output = prepare_output_directory(args.output_dir) if is_main else args.output_dir
     from .gpu_heartbeat import start_if_wanted
 
-    heartbeat = start_if_wanted(args.gpu_heartbeat, args.device)
+    heartbeat = start_if_wanted(args.gpu_heartbeat and is_main, args.device)
+    local_seed = int(args.seed) + rank * 10007
 
     adr = TeamADR(
         num_envs=num_envs,
@@ -432,7 +512,7 @@ def run(args: argparse.Namespace) -> int:
         buffer_size=args.adr_buffer_size,
         low_threshold=args.adr_low_threshold,
         high_threshold=args.adr_high_threshold,
-        seed=args.seed,
+        seed=local_seed,
         lead_stages=parse_lead_stages(args.lead_stages),
         placement_retries=args.placement_retries,
         defense_trigger_m=args.defense_trigger_m,
@@ -447,9 +527,22 @@ def run(args: argparse.Namespace) -> int:
         evaluation.load_state_dict(resumed["eval_state"])
     first_iteration = 1 if resumed is None else int(resumed["iter"]) + 1
 
-    scene = ManagerBasedRLEnv(
-        cfg=team_soccer_env_cfg(control=args.control, num_envs=num_envs, seed=args.seed, device=args.device)
-    )
+    import inspect
+
+    cfg_kwargs: dict[str, Any] = dict(control=args.control, num_envs=num_envs, seed=local_seed, device=args.device)
+    cfg_params = inspect.signature(team_soccer_env_cfg).parameters
+    if "full_sensors" in cfg_params:
+        cfg_kwargs["full_sensors"] = bool(getattr(args, "full_sensors", False))
+    if "fast_physx" in cfg_params:
+        cfg_kwargs["fast_physx"] = bool(getattr(args, "fast_physx", True))
+    if "simplify_colliders" in cfg_params:
+        cfg_kwargs["simplify_colliders"] = bool(getattr(args, "simplify_colliders", True))
+    if "solver_type" in cfg_params:
+        cfg_kwargs["solver_type"] = 0 if getattr(args, "physx_solver", "tgs") == "pgs" else 1
+    scene = ManagerBasedRLEnv(cfg=team_soccer_env_cfg(**cfg_kwargs))
+    use_compile = bool(getattr(args, "compile", True))
+    use_bf16 = bool(getattr(args, "bf16", False))
+    defer_export = bool(getattr(args, "defer_episode_export", True))
     env = TeamSoccerEnv(
         scene=scene,
         reset_sampler=adr,
@@ -458,6 +551,9 @@ def run(args: argparse.Namespace) -> int:
         floor_contact_penalty_per_second=args.floor_contact_penalty_per_second,
         robot_contact_penalty_per_second=args.robot_contact_penalty_per_second,
         robot_contact_doubling_seconds=args.robot_contact_doubling_seconds,
+        use_compile=use_compile,
+        defer_episode_export=defer_export,
+        defer_finite_checks=True,
     )
     device = env.device
     best_rows = slice(selfplay, selfplay + versus)
@@ -512,20 +608,35 @@ def run(args: argparse.Namespace) -> int:
         def get_observations(self) -> TensorDict:
             return TensorDict({"policy": learner(env.observation)}, batch_size=[learner_rows], device=device)
 
-    torch.manual_seed(args.seed)
-    runner = OnPolicyRunner(
-        LearnerView(),
-        runner_config(
-            settings=settings,
+    torch.manual_seed(local_seed)
+    # Hide torchrun env vars while constructing RSL-RL's OnPolicyRunner so it
+    # does not reject multiple DDP workers sharing one GPU; RegularizedPPO
+    # handles both single-GPU (gloo) and multi-GPU (nccl) DDP directly.
+    _saved_dist_env = {k: os.environ.pop(k) for k in ("WORLD_SIZE", "RANK", "LOCAL_RANK") if k in os.environ}
+    try:
+        runner = OnPolicyRunner(
+            LearnerView(),
+            runner_config(
+                settings=settings,
+                device=args.device,
+                iterations=args.iterations,
+                num_steps=args.steps_per_env,
+                seed=local_seed,
+            ),
+            log_dir=None,
             device=args.device,
-            iterations=args.iterations,
-            num_steps=args.steps_per_env,
-            seed=args.seed,
-        ),
-        log_dir=None,
-        device=args.device,
+        )
+    finally:
+        os.environ.update(_saved_dist_env)
+    algorithm = RegularizedPPO.adopt(
+        runner.alg,
+        past_kl_coef=args.past_kl_coef,
+        magnet_std=args.magnet_std,
+        use_compile=use_compile,
+        use_bf16=use_bf16,
+        world_size=world_size,
+        dist_backend=dist_backend,
     )
-    algorithm = RegularizedPPO.adopt(runner.alg, past_kl_coef=args.past_kl_coef, magnet_std=args.magnet_std)
     policy = policy_module(runner)
     optimizer = algorithm.optimizer
     best = copy.deepcopy(policy)
@@ -566,46 +677,64 @@ def run(args: argparse.Namespace) -> int:
     lagged.eval()
     policy.train()
 
+    if world_size > 1:
+        # Ensure identical initial weights across all DDP workers.
+        init_states = [
+            {k: v.detach().cpu() for k, v in policy.state_dict().items()} if is_main else None,
+            {k: v.detach().cpu() for k, v in best.state_dict().items()} if is_main else None,
+            {k: v.detach().cpu() for k, v in lagged.state_dict().items()} if is_main else None,
+        ]
+        dist.broadcast_object_list(init_states, src=0)
+        if not is_main:
+            policy.load_state_dict(init_states[0])
+            best.load_state_dict(init_states[1])
+            lagged.load_state_dict(init_states[2])
+
     def save_best(generation: int) -> None:
+        if not is_main:
+            return
         torch.save(
             {"model_state_dict": best.state_dict(), "generation": generation},
             output / f"best_generation_{generation:04d}.pt",
         )
 
-    if resumed is None:
+    if resumed is None and is_main:
         save_best(gate.generation)
-    _write_json(
-        output / "run_info.json",
-        {
-            "arguments": {name: str(value) for name, value in vars(args).items()},
-            "first_iteration": first_iteration,
-            "ppo_settings": dataclasses.asdict(settings),
-            "selfplay_envs": selfplay,
-            "versus_best_envs": versus,
-            "best_only_envs": best_only,
-            "opponent_pool_envs": pool_envs,
-            "opponent_pool": [str(p) for p in pool_paths],
-            "eval_envs": eval_envs,
-            "control": args.control,
-            "policy_hz": args.policy_hz,
-            "ticks_per_decision": ticks,
-            "adr_design": args.adr_design,
-            "defense_share": args.defense_share,
-            "floor_contact_penalty": args.floor_contact_penalty,
-            "floor_contact_penalty_per_second": args.floor_contact_penalty_per_second,
-            "robot_contact_penalty_per_second": args.robot_contact_penalty_per_second,
-            "robot_contact_doubling_seconds": args.robot_contact_doubling_seconds,
-            "eval_reference": (
-                f"learner {args.eval_lag_iterations} iterations earlier"
-                if frozen is None
-                else f"frozen {args.eval_checkpoint}"
-            ),
-            "learner_rows": learner_rows,
-            "observation_dim": TEAM_OBSERVATION_DIM,
-            "gpu_heartbeat": heartbeat is not None,
-        },
-    )
-    metrics_file = (output / "metrics.jsonl").open("a", encoding="utf-8", newline="\n")
+    if is_main:
+        _write_json(
+            output / "run_info.json",
+            {
+                "arguments": {name: str(value) for name, value in vars(args).items()},
+                "first_iteration": first_iteration,
+                "ppo_settings": dataclasses.asdict(settings),
+                "world_size": world_size,
+                "dist_backend": dist_backend,
+                "selfplay_envs": total_selfplay,
+                "versus_best_envs": total_versus,
+                "best_only_envs": best_only * world_size,
+                "opponent_pool_envs": pool_envs * world_size,
+                "opponent_pool": [str(p) for p in pool_paths],
+                "eval_envs": total_eval,
+                "control": args.control,
+                "policy_hz": args.policy_hz,
+                "ticks_per_decision": ticks,
+                "adr_design": args.adr_design,
+                "defense_share": args.defense_share,
+                "floor_contact_penalty": args.floor_contact_penalty,
+                "floor_contact_penalty_per_second": args.floor_contact_penalty_per_second,
+                "robot_contact_penalty_per_second": args.robot_contact_penalty_per_second,
+                "robot_contact_doubling_seconds": args.robot_contact_doubling_seconds,
+                "eval_reference": (
+                    f"learner {args.eval_lag_iterations} iterations earlier"
+                    if frozen is None
+                    else f"frozen {args.eval_checkpoint}"
+                ),
+                "learner_rows": learner_rows * world_size,
+                "observation_dim": TEAM_OBSERVATION_DIM,
+                "gpu_heartbeat": heartbeat is not None,
+            },
+        )
+    metrics_file = (output / "metrics.jsonl").open("a", encoding="utf-8", newline="\n") if is_main else None
 
     def checkpoint(iteration: int) -> None:
         path = output / f"model_iteration_{iteration:05d}.pt"
@@ -626,10 +755,47 @@ def run(args: argparse.Namespace) -> int:
         )
         temporary.replace(path)
 
-    observation = TensorDict({"policy": learner(env.observation)}, batch_size=[learner_rows], device=device)
+    fast_rollout = bool(getattr(algorithm, "_fast_scalar_gaussian", False))
+    compile_opps = use_compile and device.type == "cuda" and os.environ.get("ROBOT_SOCCER_COMPILE", "1") != "0"
+
+    def _make_sample_actor(mod: Any) -> Any:
+        actor = mod.actor
+        std_p = mod.std
+        use_amp = use_bf16 and device.type == "cuda"
+
+        def _sample(obs: torch.Tensor) -> torch.Tensor:
+            if use_amp:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    mean = actor(obs).float()
+            else:
+                mean = actor(obs)
+            return mean + torch.randn_like(mean) * std_p
+
+        return torch.compile(_sample, mode="default") if (fast_rollout and compile_opps) else _sample
+
+    best_sample_fn = _make_sample_actor(best)
+    lagged_sample_fn = _make_sample_actor(lagged)
+    peer_fns = [(_make_sample_actor(peer), peer_rows) for peer, peer_rows in pool_slices]
+
+    with torch.inference_mode():
+        obs_tensor = learner(env.observation)
+    observation = TensorDict({"policy": obs_tensor}, batch_size=[learner_rows], device=device)
+    action = torch.empty(num_envs, 4, 12, device=device)
     previous_robot_positions: torch.Tensor | None = None
     last_iteration = args.iterations
     training_started = time.monotonic()
+
+    def _record_episodes(episodes: dict[str, torch.Tensor]) -> None:
+        batches.append(episodes)
+        adr.record(episodes)
+        if pool_slices and "env_id" in episodes:
+            keep = episodes["env_id"] < (selfplay + best_only)
+            if bool(keep.any()):
+                gate.record({k: v[keep] for k, v in episodes.items()})
+        else:
+            gate.record(episodes)
+        evaluation.record(episodes)
+
     try:
         for iteration in range(first_iteration, args.iterations + 1):
             algorithm.magnet_coef = magnet_coefficient(iteration, args.magnet_kl_base, args.magnet_kl_power)
@@ -638,18 +804,30 @@ def run(args: argparse.Namespace) -> int:
             with torch.inference_mode():
                 for _ in range(args.steps_per_env):
                     with timing.section("act.learner"):
-                        learner_action = algorithm.act(observation)
-                    action = torch.empty(num_envs, 4, 12, device=device)
+                        if fast_rollout:
+                            learner_action = algorithm.fast_act(obs_tensor)
+                        else:
+                            learner_action = algorithm.act(observation)
                     action[:selfplay] = learner_action[: 4 * selfplay].reshape(selfplay, 4, 12)
                     action[selfplay:, :2] = learner_action[4 * selfplay:].reshape(versus + eval_envs, 2, 12)
                     with timing.section("act.blue"):
-                        action[best_only_rows, 2:] = best.act(blue(env.observation, best_only_rows)).reshape(best_only, 2, 12)
-                        for peer, peer_rows in pool_slices:
-                            action[peer_rows, 2:] = peer.act(blue(env.observation, peer_rows)).reshape(
-                                peer_rows.stop - peer_rows.start, 2, 12
-                            )
-                    if frozen is None:
-                        action[eval_rows, 2:] = lagged.act(blue(env.observation, eval_rows)).reshape(eval_envs, 2, 12)
+                        if fast_rollout:
+                            b_obs = env.observation[best_only_rows, 2:].reshape(-1, TEAM_OBSERVATION_DIM)
+                            action[best_only_rows, 2:] = best_sample_fn(b_obs).reshape(best_only, 2, 12)
+                            for p_fn, peer_rows in peer_fns:
+                                p_obs = env.observation[peer_rows, 2:].reshape(-1, TEAM_OBSERVATION_DIM)
+                                action[peer_rows, 2:] = p_fn(p_obs).reshape(peer_rows.stop - peer_rows.start, 2, 12)
+                            if frozen is None:
+                                e_obs = env.observation[eval_rows, 2:].reshape(-1, TEAM_OBSERVATION_DIM)
+                                action[eval_rows, 2:] = lagged_sample_fn(e_obs).reshape(eval_envs, 2, 12)
+                        else:
+                            action[best_only_rows, 2:] = best.act(blue(env.observation, best_only_rows)).reshape(best_only, 2, 12)
+                            for peer, peer_rows in pool_slices:
+                                action[peer_rows, 2:] = peer.act(blue(env.observation, peer_rows)).reshape(
+                                    peer_rows.stop - peer_rows.start, 2, 12
+                                )
+                            if frozen is None:
+                                action[eval_rows, 2:] = lagged.act(blue(env.observation, eval_rows)).reshape(eval_envs, 2, 12)
                     _env_section = timing.section("env.step_held")
                     _env_section.__enter__()
                     next_observation, reward, done, records = env.step_held(
@@ -659,135 +837,206 @@ def run(args: argparse.Namespace) -> int:
                         every_tick=None if frozen is None else frozen_every_tick,
                     )
                     _env_section.__exit__(None, None, None)
-                    observation = TensorDict(
-                        {"policy": learner(next_observation)}, batch_size=[learner_rows], device=device
-                    )
+                    obs_tensor = learner(next_observation)
                     row_done = learner(done[:, None].expand(num_envs, 4))
                     with timing.section("ppo.store"):
-                        algorithm.process_env_step(observation, learner(reward), row_done, {})
-                    with timing.section("records"):
-                        for episodes in records:
-                            batches.append(episodes)
-                            adr.record(episodes)
-                            if pool_slices and "env_id" in episodes:
-                                keep = episodes["env_id"] < (selfplay + best_only)
-                                if bool(keep.any()):
-                                    gate.record({k: v[keep] for k, v in episodes.items()})
-                            else:
-                                gate.record(episodes)
-                            evaluation.record(episodes)
+                        if fast_rollout:
+                            algorithm.fast_store(learner(reward), row_done)
+                        else:
+                            observation = TensorDict({"policy": obs_tensor}, batch_size=[learner_rows], device=device)
+                            algorithm.process_env_step(observation, learner(reward), row_done, {})
+                    if records:
+                        with timing.section("records"):
+                            for episodes in records:
+                                if world_size == 1:
+                                    _record_episodes(episodes)
+                                else:
+                                    batches.append(episodes)
+            env.check_finite()
+            if env.defer_episode_export:
+                with timing.section("records"):
+                    drained = env.drain_episodes()
+                    if drained:
+                        if world_size == 1:
+                            _record_episodes(drained)
+                        else:
+                            batches.append(drained)
+            if world_size > 1:
+                local_ep = (
+                    {name: torch.cat([batch[name] for batch in batches]) for name in batches[0]} if batches else {}
+                )
+                gathered_ep: list[dict[str, torch.Tensor]] | None = [None] * world_size if is_main else None  # type: ignore[list-item]
+                dist.gather_object(local_ep, gathered_ep, dst=0)
+                batches = []
+                if is_main:
+                    assert gathered_ep is not None
+                    nonempty = [ep for ep in gathered_ep if ep]
+                    if nonempty:
+                        merged = {name: torch.cat([ep[name] for ep in nonempty]) for name in nonempty[0]}
+                        _record_episodes(merged)
             rollout_seconds = time.perf_counter() - started
             # A PhysX failure (out of GPU memory: "Scene state is corrupted")
             # does not raise; the scene just stops updating and training goes
             # on with frozen data.  No robot anywhere moving over a whole
             # rollout only happens then.
-            robot_positions = torch.stack([robot.data.root_pos_w for robot in env.robots])
+            if env._fast_substep is not None:
+                robot_positions = env._root_pos_w
+            else:
+                robot_positions = torch.stack([robot.data.root_pos_w for robot in env.robots])
             if previous_robot_positions is not None and torch.equal(robot_positions, previous_robot_positions):
                 raise RuntimeError("no robot moved during the rollout: the physics stopped (PhysX failure?)")
             previous_robot_positions = robot_positions.clone()
             # Promote the weights that played the qualifying matches: the
-            # rollout's policy, before this iteration's update changes it
-            # (one update is num_learning_epochs x num_mini_batches Adam
-            # steps that no match has judged).
+            # rollout's policy, before this iteration's update changes it.
             promoted = False
-            if gate.ready():
+            if is_main and gate.ready():
                 best.load_state_dict(policy.state_dict())
                 generation = gate.promote()
                 adr.new_opponent(generation)
                 save_best(generation)
                 promoted = True
+            if world_size > 1:
+                sync_pkg: list[Any] = [
+                    (
+                        adr._ranges.clone(),
+                        adr._revision.clone(),
+                        adr.lead_stage,
+                        adr.opponent_generation,
+                        adr.eval_opponent,
+                        adr._attempts.clone(),
+                        adr._scored.clone(),
+                        promoted,
+                    )
+                    if is_main
+                    else None
+                ]
+                dist.broadcast_object_list(sync_pkg, src=0)
+                if not is_main:
+                    r_t, rev_t, l_st, opp_g, ev_opp, att_t, sc_t, promoted = sync_pkg[0]
+                    adr._ranges.copy_(r_t)
+                    adr._revision.copy_(rev_t)
+                    adr.lead_stage = l_st
+                    adr.opponent_generation = opp_g
+                    adr.eval_opponent = ev_opp
+                    adr._attempts.copy_(att_t)
+                    adr._scored.copy_(sc_t)
+                    if promoted:
+                        best.load_state_dict(policy.state_dict())
             update_started = time.perf_counter()
             with torch.no_grad():
-                algorithm.compute_returns(observation)
+                if fast_rollout:
+                    algorithm.fast_compute_returns(obs_tensor)
+                else:
+                    algorithm.compute_returns(observation)
             losses = algorithm.update()
             for value in losses.values():
                 if not math.isfinite(float(value)):
                     raise RuntimeError(f"non-finite PPO loss: {losses}")
             update_seconds = time.perf_counter() - update_started
 
-            if frozen is None and iteration % args.snapshot_interval == 0:
+            lagged_sync_state: dict[str, torch.Tensor] | None = None
+            if is_main and frozen is None and iteration % args.snapshot_interval == 0:
                 snapshots[iteration] = acting_state()
-                # The reference is the snapshot eval_lag_iterations back (or
-                # the oldest kept, early on); older snapshots are dropped.
                 target = max(0, iteration - args.eval_lag_iterations)
                 if target != adr.eval_opponent and target in snapshots:
                     lagged.load_state_dict(snapshots[target], strict=False)
+                    lagged_sync_state = snapshots[target]
                     adr.eval_opponent = target
                     evaluation.set_opponent(target, clear=False)
                 snapshots = {key: value for key, value in snapshots.items() if key >= adr.eval_opponent}
-            episodes_all = (
-                {name: torch.cat([batch[name] for batch in batches]) for name in batches[0]} if batches else {}
-            )
-            record: dict[str, Any] = {
-                "iteration": iteration,
-                "summary": summarize(episodes_all, env.step_dt),
-                "adr": adr.take_period_metrics(),
-                "gate": gate.take_period_metrics(),
-                **(
-                    {
-                        "pool_match_score": float(
-                            (0.5 + 0.5 * episodes_all["red_goal"][pm].float() - 0.5 * episodes_all["blue_goal"][pm].float()).mean()
-                        )
-                        if bool((pm := (episodes_all["env_id"] >= selfplay + best_only) & (episodes_all["env_id"] < selfplay + versus) & (episodes_all["kind"] == MATCH)).any())
-                        else None
-                    }
-                    if pool_slices and episodes_all and "env_id" in episodes_all
-                    else {}
-                ),
-                "eval": evaluation.take_period_metrics(),
-                "promoted": promoted,
-                "losses": {name: float(value) for name, value in losses.items()},
-                "magnet_coef": algorithm.magnet_coef,
-                "learning_rate": float(algorithm.learning_rate),
-                "action_std": float(policy.std.mean()),
-                # Robot-steps since this process started where the blow-up guard bit.
-                "blowup_guards": {"observation_clips": env.observation_clips},
-                "timing": {
-                    "rollout_seconds": rollout_seconds,
-                    "update_seconds": update_seconds,
-                    # Counted in 50 Hz ticks, the physics simulated, at every --policy-hz.
-                    "robot_steps_per_second": num_envs * 4 * args.steps_per_env * ticks
-                    / (rollout_seconds + update_seconds),
-                    **({"sections": timing.take()} if timing.ENABLED else {}),
-                },
-            }
-            metrics_file.write(json.dumps(record, sort_keys=True) + "\n")
-            metrics_file.flush()
+            if world_size > 1 and frozen is None and iteration % args.snapshot_interval == 0:
+                ls_pkg: list[Any] = [(adr.eval_opponent, lagged_sync_state) if is_main else None]
+                dist.broadcast_object_list(ls_pkg, src=0)
+                if not is_main:
+                    ev_opp, l_state = ls_pkg[0]
+                    adr.eval_opponent = ev_opp
+                    if l_state is not None:
+                        lagged.load_state_dict(l_state, strict=False)
+
             out_of_time = (
                 args.max_train_seconds is not None and time.monotonic() - training_started >= args.max_train_seconds
             )
-            if iteration % args.checkpoint_interval == 0 or iteration == args.iterations or out_of_time:
-                checkpoint(iteration)
-            summary = record["summary"]
-            ranges = " ".join(
-                f"{name}=[{values['low']:.2f},{values['high']:.2f}]" for name, values in record["adr"]["knobs"].items()
-            )
+            if world_size > 1:
+                oot_pkg: list[Any] = [out_of_time if is_main else None]
+                dist.broadcast_object_list(oot_pkg, src=0)
+                out_of_time = bool(oot_pkg[0])
 
-            def score(value: float | None) -> str:
-                return "nan" if value is None else f"{value:.3f}"
+            if is_main:
+                episodes_all = (
+                    {name: torch.cat([batch[name] for batch in batches]) for name in batches[0]} if batches else {}
+                )
+                record: dict[str, Any] = {
+                    "iteration": iteration,
+                    "summary": summarize(episodes_all, env.step_dt),
+                    "adr": adr.take_period_metrics(),
+                    "gate": gate.take_period_metrics(),
+                    **(
+                        {
+                            "pool_match_score": float(
+                                (0.5 + 0.5 * episodes_all["red_goal"][pm].float() - 0.5 * episodes_all["blue_goal"][pm].float()).mean()
+                            )
+                            if bool((pm := (episodes_all["env_id"] >= selfplay + best_only) & (episodes_all["env_id"] < selfplay + versus) & (episodes_all["kind"] == MATCH)).any())
+                            else None
+                        }
+                        if pool_slices and episodes_all and "env_id" in episodes_all
+                        else {}
+                    ),
+                    "eval": evaluation.take_period_metrics(),
+                    "promoted": promoted,
+                    "losses": {name: float(value) for name, value in losses.items()},
+                    "magnet_coef": algorithm.magnet_coef,
+                    "learning_rate": float(algorithm.learning_rate),
+                    "action_std": float(policy.std.mean()),
+                    "blowup_guards": {"observation_clips": env.observation_clips},
+                    "timing": {
+                        "rollout_seconds": rollout_seconds,
+                        "update_seconds": update_seconds,
+                        "robot_steps_per_second": total_num_envs * 4 * args.steps_per_env * ticks
+                        / (rollout_seconds + update_seconds),
+                        **({"sections": timing.take()} if timing.ENABLED else {}),
+                    },
+                }
+                assert metrics_file is not None
+                metrics_file.write(json.dumps(record, sort_keys=True) + "\n")
+                metrics_file.flush()
+                if iteration % args.checkpoint_interval == 0 or iteration == args.iterations or out_of_time:
+                    checkpoint(iteration)
+                summary = record["summary"]
+                ranges = " ".join(
+                    f"{name}=[{values['low']:.2f},{values['high']:.2f}]" for name, values in record["adr"]["knobs"].items()
+                )
 
-            print(
-                f"iteration={iteration} episodes={summary['episodes']} "
-                f"selfplay_goal={summary.get('selfplay', {}).get('advantaged_goal', float('nan')):.3f} "
-                f"probe_success={summary.get('probe', {}).get('success', float('nan')):.3f} "
-                f"slowest_speed={summary.get('selfplay', {}).get('slowest_robot_speed', float('nan')):.2f} "
-                f"floor_share={summary.get('selfplay', {}).get('floor_share', float('nan')):.2f} "
-                f"mate_touch={summary.get('selfplay', {}).get('teammate_contact_share', float('nan')):.2f} "
-                f"opp_touch={summary.get('selfplay', {}).get('opponent_contact_share', float('nan')):.2f} "
-                f"defense_success={summary.get('selfplay', {}).get('defense_probe_success', float('nan')):.3f} "
-                f"eval={score(record['eval']['window_score'])} "
-                f"generation={gate.generation} best_window={score(record['gate']['window_score'])} "
-                f"std={record['action_std']:.3f} {ranges} "
-                f"sps={record['timing']['robot_steps_per_second']:.0f}" + (" PROMOTED" if promoted else ""),
-                flush=True,
-            )
+                def score(value: float | None) -> str:
+                    return "nan" if value is None else f"{value:.3f}"
+
+                print(
+                    f"iteration={iteration} episodes={summary['episodes']} "
+                    f"selfplay_goal={summary.get('selfplay', {}).get('advantaged_goal', float('nan')):.3f} "
+                    f"probe_success={summary.get('probe', {}).get('success', float('nan')):.3f} "
+                    f"slowest_speed={summary.get('selfplay', {}).get('slowest_robot_speed', float('nan')):.2f} "
+                    f"floor_share={summary.get('selfplay', {}).get('floor_share', float('nan')):.2f} "
+                    f"mate_touch={summary.get('selfplay', {}).get('teammate_contact_share', float('nan')):.2f} "
+                    f"opp_touch={summary.get('selfplay', {}).get('opponent_contact_share', float('nan')):.2f} "
+                    f"defense_success={summary.get('selfplay', {}).get('defense_probe_success', float('nan')):.3f} "
+                    f"eval={score(record['eval']['window_score'])} "
+                    f"generation={gate.generation} best_window={score(record['gate']['window_score'])} "
+                    f"std={record['action_std']:.3f} {ranges} "
+                    f"sps={record['timing']['robot_steps_per_second']:.0f}" + (" PROMOTED" if promoted else ""),
+                    flush=True,
+                )
+            elif timing.ENABLED:
+                timing.take()
             if out_of_time:
                 last_iteration = iteration
                 break
     finally:
-        metrics_file.close()
-    _write_json(output / "training_summary.json", {"status": "COMPLETE", "last_iteration": last_iteration})
-    print(f"training=complete output={output}", flush=True)
+        if metrics_file is not None:
+            metrics_file.close()
+        if world_size > 1 and dist.is_initialized():
+            dist.destroy_process_group()
+    if is_main:
+        _write_json(output / "training_summary.json", {"status": "COMPLETE", "last_iteration": last_iteration})
+        print(f"training=complete output={output}", flush=True)
     return 0
 
 
@@ -797,6 +1046,12 @@ def main(argv: list[str] | None = None) -> int:
 
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args(argv)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if world_size > 1 and str(args.device).startswith("cuda"):
+        vis = [x for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
+        if len(vis) > 1:
+            args.device = f"cuda:{local_rank % len(vis)}"
     launcher = AppLauncher(args)
     _ = launcher.app
     return run(args)
